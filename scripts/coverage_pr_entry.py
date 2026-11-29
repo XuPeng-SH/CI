@@ -11,10 +11,11 @@ PROJECT = "matrixorigin/matrixone"
 ENTRY = PROJECT + "/.github/workflows/entrypoint.yaml@refs/heads/main"
 RELEASE_BASE = "4.2-dev"
 RELEASE_ENTRY = PROJECT + f"/.github/workflows/entrypoint.yaml@refs/heads/{RELEASE_BASE}"
-# Reviewed fixture blobs from MatrixOne #32590 and the current main variant
-# of s3_fs_test.go. Unknown variants stay on legacy until reviewed.
+# Reviewed fixture blobs from MatrixOne #32590, #33443 and the current
+# main variants of s3_fs_test.go. Unknown variants stay on legacy until reviewed.
 S3_FIXTURE_BLOBS = {
-    "cs_s3_fixture_test.go": {"250da6016644c44c6d8750b160e7391f5944fe02"},
+    "cs_s3_fixture_test.go": {"250da6016644c44c6d8750b160e7391f5944fe02",
+                              "8fc4710344574ac35163872e006e9a64c11948b3"},
     "object_storage_arguments_test.go": {"24c979e693c1456ef9d82e6eb96da7f5de355347"},
     "object_storage_test.go": {"27664e29685578d5947e466dcbb6a882d1327ea9"},
     "s3_fs_test.go": {"99e213a8b103ac9e06d583d81ebcc9000f3006bf",
