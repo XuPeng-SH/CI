@@ -12,16 +12,14 @@ import unittest
 
 DIRECTORY = Path(__file__).parents[1] / ".github/workflows"
 ENTRY = (DIRECTORY / "coverage-ut.yaml").read_text()
-WORKFLOW = (DIRECTORY / "coverage-worker-cs.yaml").read_text()
-STANDBY = (DIRECTORY / "coverage-ut-standby.yaml").read_text()
+WORKFLOW = (DIRECTORY / "coverage-worker.yaml").read_text()
 OSS_COS = (DIRECTORY / "oss-cos-check.yaml").read_text()
 STACKS = ("mty", "mnl2", "jed", "ruh")
-CONFIGS = tuple(f"CS_S3_{stack.upper()}_CONFIG" for stack in STACKS)
 
 
 def step_script(step, source=None):
     if source is None:
-        source = ENTRY if step == "check_coverage_secrets" else WORKFLOW
+        source = WORKFLOW
         if step == "eligibility":
             source = (DIRECTORY / "coverage-ut-pre-cutover.yaml").read_text()
     marker = re.search(rf"^( +)- id: {step}$", source, re.M)
@@ -30,26 +28,6 @@ def step_script(step, source=None):
 
 
 class CSS3CoverageTest(unittest.TestCase):
-    def gate(self, configs, *, member="1", label="0"):
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "output"
-            env = dict(PATH=os.environ["PATH"], GITHUB_OUTPUT=str(output), IN_ORG=member, SAFE_LABEL=label)
-            env.update({name: "opaque-test-value" for name in configs})
-            result = subprocess.run(["bash", "-c", step_script("check_coverage_secrets")],
-                                    env=env, capture_output=True, text=True)
-            self.assertNotIn("opaque-test-value", result.stdout + result.stderr)
-            return result.returncode, output.read_text()
-
-    def test_all_environments_required(self):
-        self.assertEqual(self.gate(CONFIGS), (0, "ready=true\n"))
-        for missing in CONFIGS:
-            with self.subTest(missing=missing):
-                code, output = self.gate([name for name in CONFIGS if name != missing])
-                self.assertNotEqual(code, 0)
-                self.assertEqual(output, "ready=false\n")
-        self.assertNotEqual(self.gate([], member="0", label="1")[0], 0)
-        self.assertEqual(self.gate([], member="0"), (0, "ready=false\n"))
-
     def test_normal_pr_trust_gate_preserved(self):
         for member, label, ready, allowed in (("0", "0", "true", False), ("1", "0", "true", True),
                                              ("0", "1", "true", True), ("1", "0", "false", False)):
@@ -61,44 +39,49 @@ class CSS3CoverageTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(output.read_text(), f"allowed={str(allowed).lower()}\n")
 
-    def test_shared_pool_and_pr_source_without_experiment_inputs(self):
-        self.assertIn("""'["cs-node-cache-7c14g"]'""", WORKFLOW)
-        self.assertIn("""'["cs-node-cache-7c14g","cs-{0}-node-cache-all"]'""", WORKFLOW)
+    def test_native_placement_and_pr_source_without_experiment_inputs(self):
+        self.assertIn("steps.entry.outputs.allowed == 'true' && github.run_attempt == 1", ENTRY)
+        self.assertIn("runner_label: {type: string, default: 'cs-node-cache-7c14g'}", WORKFLOW)
+        self.assertNotIn("CS_COVERAGE_CAPACITY_KUBECONFIG", WORKFLOW)
         self.assertIn("source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}", ENTRY)
         self.assertIn("repository: ${{ inputs.source }}", WORKFLOW)
         self.assertIn("head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}", ENTRY)
         self.assertIn("ref: ${{ inputs.head }}", WORKFLOW)
-        self.assertNotRegex(WORKFLOW, r"inputs\.(canary_\w+|runner_label)|weilu-runner-test|pulls/325\d+|minio-source")
+        self.assertNotRegex(WORKFLOW, r"inputs\.canary_\w+|weilu-runner-test|pulls/325\d+|minio-source")
         consumer = WORKFLOW
-        self.assertNotRegex(consumer, r"secrets\.(TEST_S3FS_(ALIYUN|QCLOUD)|S3\w+)")
+        self.assertNotRegex(consumer, r"secrets\.TEST_S3FS_(ALIYUN|QCLOUD)")
         self.assertIn("COVERAGE_UT_PACKAGE_PARALLELISM: '7'", WORKFLOW)
         self.assertIn('COVERAGE_GROUP: ${{ inputs.group }}', WORKFLOW)
 
     def test_runner_selects_only_its_own_storage(self):
-        for stack in (*STACKS, "unknown"):
-            for missing in (False, True):
-                for field in ("CS_S3_ENV", "TEST_S3FS_CS"):
-                    with self.subTest(stack=stack, missing=missing, field=field):
-                        expression = re.search(rf"{field}: \$\{{\{{(.*?)\}}\}}", WORKFLOW, re.S)[1]
-                        expression = " ".join(expression.split())
-                        expression = re.sub(r"startsWith\(runner.name, '([^']+)'\)",
-                                            lambda m: str(f"cs-{stack}-large-7c14g-runner".startswith(m[1])), expression)
-                        for env in STACKS:
-                            value = "" if missing and env == stack else env
-                            expression = expression.replace(f"secrets.CS_S3_{env.upper()}_CONFIG", repr(value))
-                        expression = expression.replace("&&", " and ").replace("||", " or ")
-                        expected = "" if stack == "unknown" or (missing and field == "TEST_S3FS_CS") else stack
-                        self.assertEqual(eval(expression, {"__builtins__": {}}), expected)
+        fields = {"TEST_S3FS_CS": STACKS}
+        fields.update({name: ("shanghai",) for name in
+                       ("IDC_ENDPOINT", "IDC_REGION", "IDC_BUCKET", "IDC_KEY", "IDC_SECRET")})
+        for provider in (*STACKS, "shanghai", "unexpected"):
+            for field, sites in fields.items():
+                with self.subTest(provider=provider, field=field):
+                    expression = re.search(rf"{field}: \$\{{\{{(.*?)\}}\}}", WORKFLOW, re.S)[1]
+                    secret_selector = re.findall(
+                        r"steps\.reader\.outputs\.site == '([^']+)'\s*&&\s*secrets\.(\w+)", expression
+                    )
+                    self.assertEqual(tuple(site for site, _ in secret_selector), sites)
+                    self.assertEqual(expression.count("secrets."), len(secret_selector))
+                    configured = re.sub(r"secrets\.\w+", repr("local-storage"), expression)
+                    selected = (" ".join(configured.split())
+                                .replace("steps.reader.outputs.site", repr(provider))
+                                .replace("&&", " and ").replace("||", " or "))
+                    self.assertEqual(eval(selected, {"__builtins__": {}}),
+                                     "local-storage" if provider in sites else "")
 
     def test_runtime_rejects_missing_config_and_isolates_attempts(self):
         script = step_script("coverage_ut").split('coverage_profile="', 1)[0]
-        for stack, config, ok in [(s, "opaque-test-value", True) for s in STACKS] + [("unknown", "value", False), ("jed", "", False)]:
+        for stack, config, ok in [(s, "opaque-test-value", True) for s in STACKS] + [("jed", "", False)]:
             for attempt in ("1", "2"):
                 with self.subTest(stack=stack, config=bool(config), attempt=attempt), tempfile.TemporaryDirectory() as directory:
                     summary = Path(directory) / "summary"
                     env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=directory,
                                GITHUB_WORKSPACE=directory, GITHUB_STEP_SUMMARY=str(summary),
-                               GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT=attempt, CS_CACHE_ENV=stack, CS_S3_ENV=stack, TEST_S3FS_CS=config,
+                               GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT=attempt, CS_CACHE_ENV=stack, COVERAGE_SITE=stack, TEST_S3FS_CS=config,
                                COVERAGE_GROUP="0", GOMAXPROCS="7", COVERAGE_UT_PACKAGE_PARALLELISM="7",
                                endpoint="legacy", TEST_S3FS_ALIYUN="legacy", TEST_S3FS_QCLOUD="legacy")
                     result = subprocess.run(["bash", "-c", script + '\ntest -z "${endpoint+x}${TEST_S3FS_ALIYUN+x}${TEST_S3FS_QCLOUD+x}"'],
@@ -114,8 +97,6 @@ class CSS3CoverageTest(unittest.TestCase):
         self.assertIn("runs-on: amd64-mo-shanghai-ut-safe", OSS_COS)
         self.assertIn("ref: refs/heads/4.2-dev", OSS_COS)
         self.assertLess(OSS_COS.index("Verify Shanghai runner isolation"), OSS_COS.index("Checkout 4.2-dev"))
-        self.assertNotIn("oss-cos-check.yaml", STANDBY)
-        self.assertNotIn("release-storage-coverage", STANDBY)
 
     def test_manual_provider_config_is_checked_before_checkout(self):
         self.assertLess(OSS_COS.index("Verify Shanghai runner isolation"), OSS_COS.index("- id: check_provider_config"))
@@ -148,13 +129,13 @@ class CSS3CoverageTest(unittest.TestCase):
                            env={**env, "GITHUB_BASE_REF": "4.2-dev", "S3BUCKET": ""})
             self.assertEqual(output.read_text(), "ready=false\n")
 
-    def test_idc_legacy_and_standby_share_the_scoped_fixture_and_pass_gate(self):
-        for file in ("coverage-ut-pre-cutover.yaml", "coverage-worker-idc.yaml"):
-            src = (DIRECTORY / file).read_text()
-            self.assertIn('source "$RUNNER_TEMP/idc_coverage_s3.sh"', src)
-            self.assertIn('require_idc_coverage_s3_tests "$coverage_report"', src)
-            self.assertLess(src.index("Preserve the trusted IDC S3 helper"), src.index("ref: ${{ " +
-                ("github.event.pull_request.head.sha" if file == "coverage-ut-pre-cutover.yaml" else "inputs.head") + " }}"))
+    def test_legacy_and_native_shanghai_coverage_share_the_scoped_fixture(self):
+        legacy = (DIRECTORY / "coverage-ut-pre-cutover.yaml").read_text()
+        self.assertIn('source "$RUNNER_TEMP/idc_coverage_s3.sh"', legacy)
+        self.assertIn('require_idc_coverage_s3_tests "$coverage_report"', legacy)
+        self.assertIn('source "$RUNNER_TEMP/idc_coverage_s3.sh"', WORKFLOW)
+        self.assertLess(WORKFLOW.index("Preserve trusted Coverage helpers"),
+                        WORKFLOW.index("Checkout MatrixOne source"))
         helper = DIRECTORY.parents[1] / "scripts/idc_coverage_s3.sh"
         command = 'source "$1"; configure_idc_coverage_s3 group-0; printf "%s\n" "$MO_CI_S3_PREFIX"; ' \
                   '[[ "$TEST_S3FS_CS" == name=cs,is-minio=true,endpoint=http://idc,* && ! -v IDC_SECRET && ! -v TEST_S3FS_ALIYUN ]]'
@@ -257,7 +238,9 @@ class CSS3CoverageTest(unittest.TestCase):
                 self.assertFalse(any(arg.startswith("-cover") for arg in args))
 
     def test_coverage_merge_uses_both_group_profiles(self):
-        merge = step_script("merge_profiles", STANDBY)
+        step = ENTRY.split("    - name: Validate complete package evidence and merge profiles\n", 1)[1]
+        step = step.split("\n    - ", 1)[0]
+        merge = textwrap.dedent(step.split("      run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             scripts = root / "scripts"

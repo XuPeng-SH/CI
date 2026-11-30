@@ -1,4 +1,4 @@
-"""Production routing has its own tests; the measured consumer is immutable."""
+"""Coverage admission, worker placement and coverage profile contracts."""
 import copy
 import hashlib
 from http.client import IncompleteRead, RemoteDisconnected
@@ -19,7 +19,6 @@ from scripts.coverage_pr_entry import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = "7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589"
 LEGACY_HELPER_SHA = "96874e708fa46db2af5a6f833b64bbd448b2d4d8"
 CALLER = (PROJECT, "pull_request_target", ENTRY)
 RELEASE_CALLER = (PROJECT, "pull_request_target", RELEASE_ENTRY)
@@ -203,30 +202,96 @@ class EntryTest(unittest.TestCase):
             self.assertEqual(route(CALLER, self.event, self.pr, 204, self.verify_fixture), {
                 "route":"cache", "allowed":"true", "head_sha":"a"*40, "head_repository":"example/matrixone"})
         wf = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
-        self.assertIn("      max-parallel: 2\n      matrix:\n        group:\n        - 0\n        - 1\n", wf)
-        self.assertIn("uses: ./.github/workflows/coverage-worker-cs.yaml", wf)
-        worker = (ROOT/".github/workflows/coverage-worker-cs.yaml").read_text()
-        self.assertIn("""'["cs-node-cache-7c14g"]'""", worker)
-        self.assertIn("cs-{0}-node-cache-all", worker)
-        self.assertNotIn("outputs.node_pair", wf)
+        self.assertIn("(steps.placement.outcome == 'success' && steps.placement.outputs.runner_labels) || '[\"\",\"\"]'", wf)
+        self.assertIn("runner_label: ${{ fromJSON(needs.check_coverage_eligibility.outputs.runner_labels)[matrix.group] }}", wf)
+        self.assertIn("uses: ./.github/workflows/coverage-queue-handoff.yaml", wf)
+        self.assertNotIn("uses: ./.github/workflows/coverage-worker.yaml", wf)
+        worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
+        self.assertLess(worker.index("scripts.coverage_standby admit"), worker.index("Checkout MatrixOne source"))
 
     def test_actual_placement_guard(self):
-        wf = (ROOT/".github/workflows/coverage-worker-cs.yaml").read_text()
-        block = wf.split("    - id: reader\n",1)[1].split("    - name: Install CS",1)[0]
+        wf = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
+        block = wf.split("    - id: reader\n",1)[1].split("\n    - ",1)[0]
         script = textwrap.dedent(block.split("      run: |\n",1)[1])
-        for site, n, actual, expected, pool, ok in (
-                ("mty",0,0,0,"mty",True), ("ruh",2,2,2,"ruh",True),
-                ("mnl2",1,1,1,"mnl2",True), ("jed",0,0,0,"jed",True),
-                ("mty",2,2,2,"mty",False), ("jed",0,0,0,"ruh",False),
-                ("jed",0,1,1,"jed",False), ("jed",0,0,1,"jed",False),
-                ("other",1,1,1,"other",False)):
+        shared = "cs-node-cache-7c14g"
+        for site, n, actual, expected, pool, label, ok in (
+                ("mty",0,0,0,"mty",shared,True), ("ruh",2,2,2,"ruh","cs-ruh-nc-n2-pr-v1",True),
+                ("mnl2",1,1,1,"mnl2",shared,True), ("jed",0,0,0,"jed","cs-jed-nc-n0-pr-v1",True),
+                ("ruh",2,2,2,"ruh","cs-jed-nc-n0-pr-v1",False),
+                ("mty",2,2,2,"mty",shared,False), ("jed",0,0,0,"ruh",shared,False),
+                ("jed",0,1,1,"jed",shared,False), ("jed",0,0,1,"jed",shared,False),
+                ("other",1,1,1,"other",shared,False)):
             with self.subTest(site=site, n=n, actual=actual, expected=expected, pool=pool), tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp)/"output"
                 env = dict(PATH=os.environ["PATH"], ACTUAL_RUNNER=f"cs-{pool}-nc-n{n}-pr-v1-abc-runner-def",
                            CS_CACHE_ENV=site, CS_CACHE_NODE=f"mo-standard-{actual}",
-                           CS_CACHE_EXPECTED_NODE=f"mo-standard-{expected}", GITHUB_OUTPUT=str(out))
+                           CS_CACHE_EXPECTED_NODE=f"mo-standard-{expected}", GITHUB_OUTPUT=str(out),
+                           REQUESTED_POOL=label)
                 self.assertEqual(subprocess.run(["bash","-c",script],env=env).returncode == 0, ok)
                 self.assertEqual(out.read_text() if out.exists() else "", f"site={site}\n" if ok else "")
+
+    def test_shanghai_runner_requires_isolation_before_checkout(self):
+        worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
+        guard = worker.split("    - id: reader\n", 1)[1].split("\n    - ", 1)[0]
+        script = textwrap.dedent(guard.split("      run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            output = directory / "output"
+            # The CI validation pod may itself mount a service-account token.
+            # Exercise the workflow's real predicates against isolated paths.
+            mounts = ("/var/run/secrets/kubernetes.io/serviceaccount/token",
+                      "/var/run/docker.sock", "/run/containerd/containerd.sock")
+            for mount in mounts:
+                self.assertIn(mount, script)
+                script = script.replace(mount, str(directory / Path(mount).name))
+            for command, contents in {
+                "uname": 'echo "$TEST_ARCH"',
+                "id": 'echo "$TEST_UID"',
+                "df": 'echo "filesystem 0 0 $TEST_FREE_KB"',
+                "sudo": 'exit "$TEST_SUDO_EXIT"',
+            }.items():
+                executable = directory / command
+                executable.write_text("#!/bin/bash\n" + contents + "\n")
+                executable.chmod(0o755)
+            base_env = {
+                "PATH": f"{directory}:{os.environ['PATH']}",
+                "GITHUB_OUTPUT": str(output),
+                "GITHUB_WORKSPACE": str(directory),
+                "ACTUAL_RUNNER": "amd64-mo-shanghai-ut-safe-abc-runner-def",
+                "REQUESTED_POOL": "amd64-mo-shanghai-ut-safe",
+                "TEST_ARCH": "x86_64", "TEST_UID": "1001",
+                "TEST_FREE_KB": "62914560", "TEST_SUDO_EXIT": "1",
+            }
+            for label, extra, allowed in (
+                    ("isolated", {}, True),
+                    ("CS queue", {"REQUESTED_POOL": "cs-node-cache-7c14g"}, False),
+                    ("different Shanghai pool", {"ACTUAL_RUNNER": "amd64-mo-shanghai-8c16g-abc-runner-def"}, False),
+                    ("root", {"TEST_UID": "0"}, False),
+                    ("wrong architecture", {"TEST_ARCH": "aarch64"}, False),
+                    ("sudo access", {"TEST_SUDO_EXIT": "0"}, False),
+                    ("small workspace", {"TEST_FREE_KB": "62914559"}, False)):
+                with self.subTest(label=label):
+                    output.write_text("")
+                    result = subprocess.run(["bash", "-c", script], env={**base_env, **extra},
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
+                    self.assertEqual(output.read_text(), "site=shanghai\n" if allowed else "")
+            for mount in mounts:
+                with self.subTest(mount=mount):
+                    output.write_text("")
+                    path = directory / Path(mount).name
+                    # A dangling socket link still indicates an unexpected mount.
+                    if path.name == "token":
+                        path.touch()
+                    else:
+                        path.symlink_to(directory / "unavailable")
+                    result = subprocess.run(["bash", "-c", script], env=base_env, capture_output=True, text=True)
+                    path.unlink()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Coverage runner exposes", result.stdout)
+                    self.assertEqual(output.read_text(), "")
+        self.assertLess(worker.index("Verify assigned runner before checkout"),
+                        worker.index("Checkout MatrixOne source"))
 
     def test_gate_exports_and_allowlisted_receipt(self):
         checks = [{"credential_role": "actions_read", "http_status": 204}]
@@ -253,14 +318,16 @@ class EntryTest(unittest.TestCase):
 
     def test_group_retry_uses_verified_head_and_rechecks_live_authorization(self):
         workflows = ROOT / ".github/workflows"
-        parent = (workflows / "coverage-ut-standby.yaml").read_text()
-        handoff = (workflows / "coverage-queue-handoff.yaml").read_text()
-        self.assertIn("source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}", parent)
-        self.assertIn("head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}", parent)
-        self.assertIn("COVERAGE_ADMITTED_SOURCE: ${{ inputs.source }}", handoff)
-        self.assertIn("COVERAGE_ADMITTED_HEAD: ${{ inputs.head }}", handoff)
-        gate = handoff.split("name: Verify retry eligibility and pinned source", 1)[1]
-        gate = gate.split("      run: ", 1)[1].splitlines()[0]
+        caller = (workflows / "coverage-ut.yaml").read_text()
+        selector = (workflows / "coverage-queue-handoff.yaml").read_text()
+        self.assertIn("source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}", caller)
+        self.assertIn("head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}", caller)
+        self.assertIn("COVERAGE_ADMITTED_SOURCE: ${{ inputs.source }}", selector)
+        self.assertIn("COVERAGE_ADMITTED_HEAD: ${{ inputs.head }}", selector)
+        marker = "name: Verify retry eligibility and pinned source"
+        check = selector.split(marker, 1)[1]
+        gate = check.split("      run: ", 1)[1].splitlines()[0]
+        self.assertLess(selector.index(marker), selector.index("scripts.coverage_standby choose"))
         source = self.pr["head"]["repo"]["full_name"]
         head = self.pr["head"]["sha"]
         for label, attempt, admitted_source, admitted_head, member, stale, allowed in (
@@ -309,18 +376,15 @@ class EntryTest(unittest.TestCase):
                 self.assertEqual(subprocess.run(["bash", "-c", gate], env=gate_env).returncode,
                                  0 if allowed else 1)
 
-    def test_release_rollout_opt_in_is_not_available_in_the_legacy_workflow(self):
+    def test_release_opt_in_reaches_the_selector_and_retry(self):
         workflows = ROOT / ".github/workflows"
-        standby = (workflows / "coverage-ut-standby.yaml").read_text()
-        handoff = (workflows / "coverage-queue-handoff.yaml").read_text()
-        self.assertNotIn("COVERAGE_ENABLE_4_2_DEV", (workflows / "coverage-ut.yaml").read_text())
-        self.assertIn("COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}", standby)
-        self.assertIn("enable_4_2_dev: ${{ inputs.enable_4_2_dev }}", standby)
-        self.assertIn("COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}", handoff)
-        self.assertIn(RELEASE_ENTRY, handoff)
-        self.assertNotIn("enable_cs_site_retry", (workflows / "coverage-ut.yaml").read_text())
-        self.assertIn("enable_cs_site_retry: ${{ inputs.enable_cs_site_retry }}", standby)
-        self.assertIn("COVERAGE_CS_SITE_RETRY: ${{ inputs.enable_cs_site_retry }}", handoff)
+        caller = (workflows / "coverage-ut.yaml").read_text()
+        selector = (workflows / "coverage-queue-handoff.yaml").read_text()
+        self.assertIn("COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}", caller)
+        self.assertIn("enable_4_2_dev: ${{ inputs.enable_4_2_dev }}", caller)
+        self.assertIn("COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}", selector)
+        self.assertIn(RELEASE_ENTRY, selector)
+        self.assertIn("inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev'", selector)
 
     def test_release_retry_checks_fixture_again_and_emits_exact_base(self):
         self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = RELEASE_BASE
@@ -339,7 +403,6 @@ class EntryTest(unittest.TestCase):
                 env.update(GITHUB_EVENT_PATH=str(root / "event"), GITHUB_OUTPUT=str(root / "outputs"),
                            RUNNER_TEMP=tmp, GITHUB_RUN_ATTEMPT="2", CS_PR_METADATA_TOKEN="fixture-only",
                            CS_CACHE_READ_TOKEN="fixture-only", COVERAGE_ENABLE_4_2_DEV=enabled,
-                           COVERAGE_CS_SITE_RETRY="true",
                            COVERAGE_ADMITTED_SOURCE="example/matrixone", COVERAGE_ADMITTED_HEAD=admitted_head)
                 with mock.patch.dict(os.environ, env, clear=True), \
                      mock.patch.dict(sys.modules, node_cache_real_pr_gate=client), \
@@ -359,11 +422,11 @@ class EntryTest(unittest.TestCase):
                     self.assertFalse(receipt.exists())
 
     def test_cs_go_selection_uses_the_reviewed_cache_only_for_matching_source(self):
-        worker = (ROOT/".github/workflows/coverage-worker-cs.yaml").read_text()
+        worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
         check = "    - name: Check the restored Go version against go.mod\n"
         setup = "    - name: Set up the Go version declared by the source\n"
         export = "    - name: Export the selected Go root for the build and cache\n"
-        gate = "if: steps.go_toolchain.outputs.matches != 'true'"
+        gate = "if: steps.reader.outputs.site != 'shanghai' && steps.go_toolchain.outputs.matches != 'true'"
         comparison = worker.split(check, 1)[1].split(setup, 1)[0]
         installer = worker.split(setup, 1)[1].split(export, 1)[0]
         exporter = worker.split(export, 1)[1].split("    - ", 1)[0]
@@ -399,98 +462,18 @@ class EntryTest(unittest.TestCase):
                            cwd=root, env=env, check=True)
             self.assertEqual((root/"env").read_text(), "GOROOT=/official/go\n")
 
-    def test_exact_measured_jobs_and_coverage_handoff(self):
-        # Hash the complete three-job body from the measured immutable pin,
-        # after undoing the production entry wiring and display-only diagnostics.
-        path = ROOT/".github/workflows/coverage-ut.yaml"
-        src = path.read_text()
-        # Reconstruct the old job wrapper only to preserve the pre-existing measured-body digest.
-        worker = (ROOT/".github/workflows/coverage-worker-cs.yaml").read_text()
-        steps = "    - id: reader\n" + worker.split("    - id: reader\n", 1)[1]
-        # The bootstrap is exercised separately. Restore its measured version
-        # here so the digest still guards every UT and artifact step.
-        bootstrap = "      run: bash .standby/scripts/coverage_cs_build_tools.sh\n"
-        self.assertEqual(steps.count(bootstrap), 1)
-        steps = steps.replace(bootstrap, (
-            "      run: |\n"
-            "        set -euo pipefail\n"
-            "        if command -v gcc && command -v g++ && command -v make && command -v pkg-config && command -v cmake && command -v python; then\n"
-            "          echo 'Build dependencies are already available.'\n"
-            "        else\n"
-            "          sudo apt-get -o Acquire::ForceIPv4=true update\n"
-            "          sudo apt-get -o Acquire::ForceIPv4=true install -y build-essential cmake pkg-config python3 python-is-python3\n"
-            "        fi\n"
-        ))
-        # Build and artifact steps retain the measured body. Go selection is
-        # checked separately against the restored and source-selected tools.
-        before, after = steps.split("    - name: Check the restored Go version against go.mod\n", 1)
-        marker = "    - name: Prepare Python UDF contract tests\n"
-        steps = before + marker + after.split(marker, 1)[1]
-        # Undo only the review-time diagnostic reordering for the digest;
-        # production writes the compact summary before optional analysis.
-        marker_summary = (
-            '          python3 -I "$RUNNER_TEMP/coverage-summarize-ut-report.py" "${report}" \\\n'
-            '            --compact-output "$RUNNER_TEMP/ut-failure-compact.txt" | tee -a "${summary}" || true\n'
-        )
-        old_summary = ('          python "$GITHUB_WORKSPACE/.ci-workflow/scripts/summarize_ut_report.py" '
-                       '"${report}" | tee -a "${summary}" || true\n')
-        analysis_start = "    - name: Analyze and summarize failed coverage UT\n"
-        diagnostics_start = "    - name: Collect coverage UT runner diagnostics\n"
-        before, after = steps.split(analysis_start, 1)
-        analysis, after = after.split(diagnostics_start, 1)
-        self.assertEqual(analysis.count(marker_summary), 1)
-        summary_slot = "          fi\n        fi\n"
-        self.assertEqual(analysis.count(summary_slot), 1)
-        analysis = analysis.replace(marker_summary, "").replace(summary_slot, "          fi\n"+old_summary+"        fi\n")
-        steps = before + analysis_start + analysis + diagnostics_start + after
-        # Ignore diagnostic-only instrumentation, not the smoke command or
-        # its mandatory pass assertions, when comparing the measured body.
-        phase_setup = '        phase_failure="${RUNNER_TEMP}/ut-coverage-phase-failure.txt"\n        phase_name=configure_coverage\n'
-        self.assertEqual(steps.count(phase_setup), 1)
-        before, after = steps.split(phase_setup, 1)
-        steps = before + after.split('        trap \'record_unreported_phase_failure "$?"\' EXIT\n', 1)[1]
-        record = '          if [ "${phase_status}" != \'0\' ]; then\n            record_phase_failure "${phase_status}"\n          fi\n'
-        self.assertEqual(steps.count(record), 1)
-        steps = steps.replace(record, '').replace('} >> "${phase_failure}"', '} > "${phase_failure}"')
-        for phase in ("select_coverage_group", "configure_native_flags", "launch_coverage_suite"):
-            marker_phase = f"        phase_name={phase}\n"
-            self.assertEqual(steps.count(marker_phase), 1)
-            steps = steps.replace(marker_phase, "")
-        # The failure step may print diagnostics, but its condition, timeout,
-        # placement and final exit must match the measured worker.
-        marker = "    - name: Fail on coverage UT failure\n"
-        before_failure, failure = steps.split(marker, 1)
-        next_step = "    - name: Upload persistent tool recovery evidence\n"
-        failure, after_failure = failure.split(next_step, 1)
-        header, commands = failure.split("      run: |\n", 1)
-        self.assertTrue(commands.endswith("        exit 1\n"))
-        steps = before_failure + marker + header + "      run: exit 1\n" + next_step + after_failure
-        steps = (steps.replace("inputs.group", "matrix.group")
-                      .replace("inputs.source", "needs.check_coverage_eligibility.outputs.head_repository")
-                      .replace("inputs.head", "needs.check_coverage_eligibility.outputs.head_sha"))
-        body = ("  ut-coverage-linux-x86:\n    name: UT Coverage group ${{ matrix.group }} on Ubuntu/x86\n    strategy:\n      fail-fast: false\n      max-parallel: 2\n      matrix:\n        group:\n        - 0\n        - 1\n    outputs:\n      status: ${{ steps.coverage_status.outputs.status }}\n    needs:\n    - check_coverage_eligibility\n    if: ${{ needs.check_coverage_eligibility.outputs.allowed == 'true' }}\n    environment: ci\n    runs-on: cs-node-cache-7c14g\n    timeout-minutes: 320\n    steps:\n" + steps + src[src.index("  merge-coverage-groups:"):]).rstrip()
-        old_checkout = "repository: matrixorigin/CI\n        ref: "+PIN
-        self.assertEqual(body.count(old_checkout), 2)
-        body = body.replace(old_checkout, "repository: ${{ job.workflow_repository }}\n        ref: ${{ job.workflow_sha }}")
-        original_route = ("    runs-on: ${{ format('cs-{0}-nc-n{1}-pr-v1', inputs.environment, inputs.node_pair == '12' && (matrix.group == 0 && '1'\n"
-                          "      || '2') || matrix.group) }}")
-        body = body.replace("    runs-on: cs-node-cache-7c14g", original_route)
-        before, rest = body.split("    - id: reader\n", 1)
-        body = before + "    - name: Install CS runner build dependencies\n" + rest.split("    - name: Install CS runner build dependencies\n",1)[1]
-        body = body.replace("steps.reader.outputs.site", "inputs.environment")
-        generation = "${{ inputs.bvt_generation || format"
-        self.assertEqual(body.count(generation), 1)
-        body = body.replace(generation, "${{ '' || format")
-        # Repo-pinned actionlint rejects an unconditional 'if: true'. Its
-        # absence has the exact same default success() behavior.
-        label = "      name: Configure reviewed node cache with private incremental writes\n"
-        self.assertEqual(body.count(label), 1)
-        body = body.replace(label, label+"      if: ${{ true }}\n")
-        # Includes the restricted S3 smoke selection, the full test command,
-        # producer status guards and artifact handoff.
-        self.assertEqual(hashlib.sha256(body.encode()).hexdigest(), "5320d042b6c1e76b01bb8b55296547eb469544c99195b83f914a1275c0df655c")
-        for field in ("coverage_ready:", "coverage_status:", "bvt_generation:", "cache_seed:"):
-            self.assertIn(field, src.split("jobs:\n")[0])
+    def test_native_scheduling_preserves_the_measured_test_suite(self):
+        worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
+        # The command, package scope, negative storage checks, execution
+        # budgets and profile compaction are shared by both sites.
+        measured = worker.split('        phase_start discover_packages\n', 1)[1].split('    - name: Print failed coverage UT packages and tests\n', 1)[0]
+        self.assertEqual(hashlib.sha256(('        phase_start discover_packages\n' + measured).encode()).hexdigest(),
+                         "246b1f9fdc0a690de3afe511b62c90e24b2d2f6c3040faac2e083505b9232ea4")
+        caller = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
+        for output in ("coverage_ready:", "coverage_status:", "bvt_generation:"):
+            self.assertIn(output, caller.split("jobs:\n", 1)[0])
+        self.assertIn("python3 scripts/coverage_group_collect.py", caller)
+        self.assertIn("python3 scripts/coverage_two_groups_merge.py", caller)
 
     def test_fallback_keeps_the_legacy_body_with_updated_runner_and_storage_policy(self):
         s = (ROOT/".github/workflows/coverage-ut-pre-cutover.yaml").read_text()

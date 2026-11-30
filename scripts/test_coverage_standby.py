@@ -4,8 +4,9 @@ import os
 import tempfile
 import urllib.error
 from io import BytesIO
+from itertools import chain, repeat
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from scripts import coverage_standby as s
 from scripts.coverage_pr_entry import RELEASE_BASE
 
@@ -25,7 +26,7 @@ class ParentAdmission(unittest.TestCase):
                            head_branch=s.WORKER_REF, head_sha=self.t['revision'],
                            display_title=s.title(self.t, 'cs'), status='in_progress')
         self.selector_env = dict(GITHUB_RUN_ID='42', GITHUB_RUN_ATTEMPT='1', GROUP='0', PR='32922',
-                                 HEAD=self.sha, SOURCE=self.src, CHILD='51')
+                                 HEAD=self.sha, SOURCE=self.src, CHILD='51', COVERAGE_INITIAL_LABEL=s.capacity.LABEL)
 
     def test_rerun_parent_identity_is_attempt_bound(self):
         rerun = dict(self.t,attempt=2)
@@ -210,13 +211,13 @@ class ParentAdmission(unittest.TestCase):
     def test_choose_rechecks_the_same_parent_after_grant_read_throttle(self):
         def select(ticket, *_):
             ticket.update(revision=self.t['revision'], key=self.t['key'])
-            return 51, self.t['revision'], self.grant['nonce'], 'cs', 0
+            return 51, self.grant['nonce'], 'cs'
 
         for scenario, cooldown, selection_limit, failure in (
             ('active', 120, s.SELECTOR_RESERVATION_SECONDS, None),
             ('rerun', 120, s.SELECTOR_RESERVATION_SECONDS, (ValueError, 'identity mismatch: run_attempt')),
             ('selection deadline', 120, 100, (s.AdmissionDeadlineExceeded, 'cooldown exceeds')),
-            ('handoff deadline', 301, s.SELECTOR_RESERVATION_SECONDS, (s.AdmissionDeadlineExceeded, 'cooldown exceeds')),
+            ('long cooldown', 301, s.SELECTOR_RESERVATION_SECONDS, None),
         ):
             now = 0
             reads = []
@@ -240,7 +241,7 @@ class ParentAdmission(unittest.TestCase):
                  patch.dict(os.environ, {**self.selector_env, 'RUNNER_TEMP': tmp,
                                          'GITHUB_OUTPUT': str(Path(tmp, 'outputs'))}), \
                  patch.object(s, 'SELECTOR_RESERVATION_SECONDS', selection_limit), \
-                 patch.object(s, 'select_cs', side_effect=select) as reserve, patch.object(s, 'run', side_effect=read), \
+                 patch.object(s, 'select_worker', side_effect=select) as reserve, patch.object(s, 'run', side_effect=read), \
                  patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
                 grant = Path(tmp, 'grant.json')
                 if failure is None:
@@ -253,7 +254,7 @@ class ParentAdmission(unittest.TestCase):
                     self.assertFalse(grant.exists())
                     self.assertFalse(Path(tmp, 'outputs').exists())
                 reserve.assert_called_once()
-                expected_times = [0, 0, 120] if scenario in ('active', 'rerun') else [0, 0]
+                expected_times = [0, 0] if scenario == 'selection deadline' else [0, 0, cooldown]
                 self.assertEqual(reads, [(42, t) for t in expected_times])
                 self.assertEqual(now, expected_times[-1])
 
@@ -269,9 +270,9 @@ class ParentAdmission(unittest.TestCase):
                 return {'object':{'sha':'b'*40}}
 
             with self.subTest(active=active), tempfile.TemporaryDirectory() as tmp, \
-                 patch.dict(os.environ,{**env,'RUNNER_TEMP':tmp}), \
+                 patch.dict(os.environ,{**env,'RUNNER_TEMP':tmp,'COVERAGE_INITIAL_LABEL':s.capacity.LABEL}), \
                  patch.object(s,'run',return_value=dict(self.p,status='queued')), \
-                 patch.object(s,'one',side_effect=metadata), patch.object(s,'dispatch',return_value=(51,(assigned,1))) as dispatch, \
+                 patch.object(s,'one',side_effect=metadata), patch.object(s,'dispatch',return_value=(51, 'cs', assigned, 1)) as dispatch, \
                  patch.object(s,'output'), \
                  patch.object(s,'PARENT_POLLS',2), patch.object(s.time,'sleep'):
                 if active:
@@ -509,7 +510,7 @@ class ParentAdmission(unittest.TestCase):
 
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 env = {**self.selector_env, 'RUNNER_TEMP': tmp, 'GITHUB_OUTPUT': str(Path(tmp, 'outputs')),
-                       'COVERAGE_CS_SITE_RETRY': 'true'}
+                       'COVERAGE_INITIAL_LABEL': s.capacity.LABEL}
                 with patch.dict(os.environ, env), patch.object(s, 'api', side_effect=api), \
                      patch.object(s, 'DISPATCH_METADATA_POLLS', 4), \
                      patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
@@ -1096,8 +1097,13 @@ class ParentAdmission(unittest.TestCase):
 
 
 class Queue(unittest.TestCase):
+    def setUp(self):
+        self.active = {"status": "in_progress", "runner_id": 1,
+                       "runner_name": "cs-jed-nc-n1-pr-v1-abc-runner-def"}
+
     def test_moving_ref_reconciles_only_verified_ungranted_child(self):
-        for pool in ('cs', 'idc'):
+        for pools in (('cs', 'cs'), ('idc', 'cs'), ('cs', 'idc')):
+            routes = iter(pools)
             t = dict(parent=1, attempt=1, group=0, head='a'*40)
             rev1, rev2 = 'b'*40, 'c'*40
             events, dispatched = [], []
@@ -1106,6 +1112,7 @@ class Queue(unittest.TestCase):
                     events.append('cancel')
                     self.assertEqual(path, '/actions/runs/101/cancel')
                     return {}, 0
+                self.assertEqual(data["inputs"]["pool"], pools[len(dispatched)])
                 dispatched.append(json.loads(data['inputs']['ticket']))
                 events.append('dispatch')
                 return {'workflow_run_id': 100 + len(dispatched)}, 0
@@ -1116,108 +1123,33 @@ class Queue(unittest.TestCase):
                 return dict(id=r, repository={'full_name':s.REPO},run_attempt=1,
                     path='.github/workflows/'+s.WORKER,event='workflow_dispatch',
                     head_branch=s.WORKER_REF,head_sha=rev2,
-                    display_title=s.title(dispatched[r-101],pool),
+                    display_title=s.title(dispatched[r-101],pools[r-101]),
                     status='completed' if stopped else 'queued')
             with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'RUNNER_TEMP': tmp}), \
                  patch.object(s,'parent_meta'), patch.object(s,'api',side_effect=post), \
                  patch.object(s,'one',side_effect=[{'object':{'sha':x}} for x in (rev1,rev2)]), \
-                 patch.object(s,'run',side_effect=metadata), patch.object(s,'observe',return_value=(None, 0)) as observe:
-                r, rev, nonce, first = s.reserve(t, pool, float("inf"))
+                 patch.object(s,'run',side_effect=metadata), patch.object(s,'observe',return_value=None) as observe:
+                r, nonce, actual_pool, job, _ = s.reserve(t, lambda _: (s.POOLS[next(routes)], float("inf")), float("inf"))
+                self.assertEqual((actual_pool, t["revision"]), (pools[1], rev2))
             self.assertEqual(events, ['dispatch','cancel','confirmed','dispatch'])
-            self.assertEqual((r,rev,s.digest(nonce)),(102,rev2,dispatched[1]['key']))
+            self.assertEqual((r,s.digest(nonce)),(102,dispatched[1]['key']))
             self.assertNotEqual(dispatched[0]['key'],dispatched[1]['key'])
-            if pool == 'cs':
-                observe.assert_called_once_with(102, t, 'cs')
-                self.assertEqual(first, (None, 0))
-            else:
-                observe.assert_not_called()
-                self.assertIsNone(first)
+            observe.assert_called_once_with(102, t, pools[1])
+            self.assertIsNone(job)
 
     def test_revision_retry_fails_closed(self):
         t = dict(parent=1, attempt=1, group=0, head='a'*40)
         for error, count in [(ValueError('identity mismatch'),0),
-                             (s.DispatchRevisionChanged(101,'c'*40),1)]:
+                             (s.DispatchRevisionChanged(101,'c'*40,'idc'),1)]:
+            now = [0]
             with patch.object(s,'one',return_value={'object':{'sha':'b'*40}}), \
                  patch.object(s,'parent_meta'), patch.object(s,'dispatch',side_effect=error) as send, \
                  patch.object(s,'child_meta',return_value={'status':'queued'}), \
-                 patch.object(s,'api') as post, patch.object(s.time,'sleep'):
+                 patch.object(s,'api') as post, patch.object(s.time,'monotonic',side_effect=lambda: now[0]), \
+                 patch.object(s.time,'sleep',side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
                 with self.assertRaises(ValueError):
-                    s.reserve(t,'idc',float('inf'))
+                    s.reserve(t, lambda _: (s.capacity.SHANGHAI, float('inf')), float('inf'))
                 self.assertEqual((send.call_count,post.call_count),(1,count))
-
-    def test_idc_diagnostics_preserve_assertion_and_internal_timeout(self):
-        import subprocess, tempfile, textwrap
-        from pathlib import Path
-        wf = (Path(__file__).resolve().parents[1]/'.github/workflows/coverage-worker-idc.yaml').read_text()
-        diag = wf.split('    - name: Collect bounded Shanghai failure evidence\n')[1]
-        before, after = diag.split('    - name: Record actual packages',1)
-        self.assertEqual(before.count("steps.coverage_ut.outcome == 'failure'"),2)
-        self.assertIn('exit "${test_status}"', wf.split('    - name: Collect bounded')[0])
-        script = textwrap.dedent(before.split('      run: |\n')[1].split('    - name: Upload')[0])
-        for reason in ('assertion', 'timeout'):
-            with tempfile.TemporaryDirectory() as d:
-                root = Path(d)
-                if reason == 'assertion':
-                    rows = [dict(Action='output',Package='p',Test='t',Output='expected 3, got 2'),
-                            dict(Action='fail',Package='p',Test='t')]
-                    (root/'ut-coverage-report.json').write_text('\n'.join(map(json.dumps,rows)))
-                else:
-                    (root/'ut-coverage-timeout.txt').write_text('deadline reached: coverage_ut')
-                output = root/'outputs'
-                subprocess.run(['bash','-c',script],check=True,capture_output=True,
-                    env={**os.environ,'RUNNER_TEMP':d,'GITHUB_OUTPUT':str(output)})
-                dst = Path(output.read_text().strip().split('=',1)[1])
-                if reason == 'assertion':
-                    self.assertIn('expected 3, got 2',(dst/'failed-test-output.txt').read_text())
-                else:
-                    self.assertIn('deadline reached',(dst/'ut-coverage-timeout.txt').read_text())
-
-    def setUp(self):
-        self.q = dict(status='queued', runner_name='', runner_id=0, id=2)
-        self.active = dict(self.q, status='in_progress', runner_name='cs-jed-nc-n1-pr-v1-abc-runner-def', runner_id=123)
-        self.env = dict(GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='42', GROUP='0', HEAD='a'*40, SOURCE='fork/matrixone', PR='32922')
-
-    def test_deadline(self):
-        self.assertEqual(s.decide(self.q, 50, None), (None, 50))
-        self.assertEqual(s.decide(self.q, 3649, 50), (None, 50))
-        self.assertEqual(s.decide(self.q, 3650, 50), ('idc', 50))
-        self.assertEqual(s.decide(self.active, 3670, 50), ('cs', 50))
-        self.assertEqual(s.decide(dict(self.q, runner_id=2), 3670, 50), (None, 50))
-        self.assertEqual(s.decide(dict(self.q, status='waiting'), 3670, 50), (None, 50))
-        with self.assertRaises(ValueError):
-            s.decide(dict(self.q, status='completed'), 3670, 50)
-
-    def test_first_pool_plan_is_fresh_distinct_and_accounts_for_pending_work(self):
-        now = 1000
-        m0, m1, r0 = ("cs-mnl2-nc-n0-pr-v1", "cs-mnl2-nc-n1-pr-v1", "cs-ruh-nc-n0-pr-v1")
-        rows = [dict(pool=m0, slots=3, pending=1), dict(pool=m1, slots=2, pending=1),
-                dict(pool=r0, slots=1, pending=0)]
-        receipt = lambda choices, captured=now: json.dumps(dict(captured_at=captured, pools=choices))
-        self.assertEqual(s.first_cs_pool_plan(receipt(rows), now), (m0, r0))
-        self.assertEqual(s.first_cs_pool_plan(receipt([dict(rows[0], pending=3), rows[1]]), now), (m1,))
-        for bad in (None, "{}", receipt(rows, captured=now - 181), receipt(rows, captured=now + 1),
-                    receipt(rows + [rows[0]]), receipt([dict(rows[0], slots=True)]),
-                    receipt([dict(rows[0], pool="ubuntu-latest")])):
-            self.assertEqual(s.first_cs_pool_plan(bad, now), ())
-
-        for captured in (10**1000, -(10**1000)):
-            with self.subTest(positive=captured > 0):
-                # A valid receipt well under 4 KiB can still contain an integer
-                # outside the range representable by wall-clock floats.
-                self.assertEqual(s.first_cs_pool_plan(receipt(rows, captured), float(now)), ())
-
-    def test_equal_offers_spread_by_parent_without_disturbing_higher_capacity_rank(self):
-        first, second = "cs-mnl2-nc-n0-pr-v1", "cs-ruh-nc-n0-pr-v1"
-        offers = [dict(pool=pool, slots=2, pending=0) for pool in (first, second)]
-        receipt = json.dumps(dict(captured_at=1000, pools=offers))
-        with_smaller_offer = json.dumps(dict(captured_at=1000, pools=[*offers,
-            dict(pool="cs-mnl2-nc-n1-pr-v1", slots=1, pending=0)]))
-        plans = set()
-        for parent in range(20):
-            plan = s.first_cs_pool_plan(receipt, 1000, parent=parent)
-            plans.add(plan)
-            self.assertEqual(s.first_cs_pool_plan(with_smaller_offer, 1001, parent=parent), plan)
-        self.assertEqual(plans, {(first, second), (second, first)})
 
     def test_first_pool_requires_exact_label_and_assigned_runner_prefix(self):
         pool = "cs-mnl2-nc-n2-pr-v1"
@@ -1226,7 +1158,7 @@ class Queue(unittest.TestCase):
         row = dict(self.active, labels=[pool], runner_name=pool + "-abc-runner-def",
                    name=name, run_id=12, run_attempt=1)
         with patch.object(s, "api", return_value=({"total_count": 1, "jobs": [row]}, 2)):
-            self.assertEqual(s.observe(12, ticket, "cs"), (row, 2))
+            self.assertEqual(s.observe(12, ticket, "cs"), row)
         for wrong in (dict(row, labels=[s.POOLS["cs"]]),
                       dict(row, status="queued", runner_name="cs-mnl2-nc-n0-pr-v1-abc-runner-def"),
                       dict(row, runner_id=True), dict(row, run_attempt=2)):
@@ -1246,9 +1178,9 @@ class Queue(unittest.TestCase):
             with self.subTest(change=change):
                 observed = dict(row, **change)
                 with patch.object(s, "api", return_value=({"total_count": 1, "jobs": [observed]}, 2)):
-                    job, now = s.observe(12, ticket, "cs")
+                    job = s.observe(12, ticket, "cs")
                 self.assertEqual(job, observed if observed["labels"] else None)
-                self.assertEqual(s.decide(job, now, 1, exact_probe=True), (None, 1))
+                self.assertFalse(job and s.assigned(job, "cs"))
 
     def test_exact_observation_can_defer_an_unavailable_job_read(self):
         ticket = {"group": 0, "scale_set": "cs-mnl2-nc-n2-pr-v1"}
@@ -1258,435 +1190,10 @@ class Queue(unittest.TestCase):
             error = urllib.error.HTTPError(path, code, "injected", headers, None)
             with self.subTest(code=code, headers=headers), patch.object(s, "api", side_effect=error):
                 if can_defer:
-                    self.assertEqual(s.observe(12, ticket, "cs"), (None, None))
+                    self.assertIsNone(s.observe(12, ticket, "cs"))
                 else:
                     with self.assertRaises(urllib.error.HTTPError):
                         s.observe(12, ticket, "cs")
-
-    def test_formal_first_pool_supports_distinct_prs_on_main_and_4_2_dev(self):
-        targets = ("cs-ruh-nc-n0-pr-v1", "cs-mnl2-nc-n0-pr-v1")
-        env = dict(GITHUB_REPOSITORY=s.REPO, GITHUB_EVENT_NAME="pull_request_target",
-                   COVERAGE_CS_FIRST_POOL_ENABLED="true", COVERAGE_ENABLE_4_2_DEV="true")
-        for base, caller in (("main", "main"), ("4.2-dev", "main"), ("4.2-dev", "4.2-dev")):
-            context = dict(env, GITHUB_BASE_REF=base, GITHUB_WORKFLOW_REF=f"{s.REPO}/{s.ENTRY}@refs/heads/{caller}")
-            for pr in (32922, 30102, 33401):
-                with self.subTest(base=base, caller=caller, pr=pr), \
-                     patch.dict(os.environ, context, clear=True), \
-                     patch.object(s, "first_cs_pool_plan", return_value=targets) as plan:
-                    ticket = dict(parent=42, pr=pr, attempt=1, group=0)
-                    self.assertEqual(s.choose_initial_scale_set(ticket), targets[0])
-                    self.assertEqual(s.choose_initial_scale_set(dict(ticket, group=1)), targets[1])
-                    self.assertTrue(all(call.kwargs == {"parent": 42} for call in plan.call_args_list))
-
-    def test_first_pool_rejects_disabled_untrusted_unsupported_and_retry_contexts(self):
-        main = f"{s.REPO}/{s.ENTRY}@refs/heads/main"
-        release = f"{s.REPO}/{s.ENTRY}@refs/heads/4.2-dev"
-        ticket = dict(parent=42, pr=30102, attempt=1, group=0)
-        env = dict(GITHUB_REPOSITORY=s.REPO, GITHUB_EVENT_NAME="pull_request_target",
-                   GITHUB_WORKFLOW_REF=main, GITHUB_BASE_REF="main", COVERAGE_CS_FIRST_POOL_ENABLED="true")
-        cases = (
-            dict(GITHUB_WORKFLOW_REF="untrusted"),
-            dict(GITHUB_WORKFLOW_REF=release),
-            dict(GITHUB_EVENT_NAME="push", GITHUB_WORKFLOW_REF=
-                 f"{s.REPO}/.github/workflows/coverage-standby-pr32922.yaml@refs/heads/weilu-runner-test"),
-            dict(GITHUB_EVENT_NAME="workflow_dispatch"),
-            dict(GITHUB_REPOSITORY="fork/matrixone"),
-            dict(GITHUB_BASE_REF="4.2-dev"),
-            dict(GITHUB_BASE_REF="4.1-dev", COVERAGE_ENABLE_4_2_DEV="true"),
-            dict(COVERAGE_CS_FIRST_POOL_ENABLED=""),
-            dict(COVERAGE_CS_FIRST_POOL_ENABLED="false"),
-        )
-        with patch.object(s, "first_cs_pool_plan") as plan:
-            for change in cases:
-                with self.subTest(change=change), patch.dict(os.environ, dict(env, **change), clear=True):
-                    self.assertIsNone(s.choose_initial_scale_set(ticket))
-            with patch.dict(os.environ, env, clear=True):
-                for change in (dict(attempt=2), dict(pr=0), dict(pr=True), dict(pr=10_000_000)):
-                    self.assertIsNone(s.choose_initial_scale_set(dict(ticket, **change)))
-            plan.assert_not_called()
-
-    def test_exact_pool_retries_partial_runner_metadata_without_redispatch(self):
-        pool = "cs-mnl2-nc-n2-pr-v1"
-        ticket = dict(parent=42, group=0, scale_set=pool)
-        row = dict(self.active, name="Coverage reservation CS group 0", run_id=12,
-                   run_attempt=1, labels=[pool], runner_name=pool + "-abc-runner-def")
-        initial = (dict(row, status="queued", runner_id=0, runner_name=""), 1)
-        for missing in ({"runner_id": 0}, {"runner_name": None}):
-            with self.subTest(missing=missing), \
-                 patch.object(s, "reserve", return_value=(12, "b"*40, "nonce", initial)) as reserve, \
-                 patch.object(s, "api", side_effect=[
-                     ({"total_count": 1, "jobs": [dict(row, **missing)]}, 31),
-                     ({"total_count": 1, "jobs": [row]}, 36),
-                 ]) as requests, patch.object(s.time, "sleep"), patch.object(s, "withdraw_cs") as withdraw:
-                result = s.select_cs(ticket, False, s.time.monotonic() + 60)
-            self.assertEqual(result, (12, "b"*40, "nonce", "cs", 1))
-            reserve.assert_called_once()
-            withdraw.assert_not_called()
-            self.assertEqual(requests.call_count, 2)
-            self.assertIs(requests.call_args_list[0].kwargs["cache"], requests.call_args_list[1].kwargs["cache"])
-
-    def test_exact_pool_freshness_at_dispatch_matches_receipt_grant_and_output(self):
-        target = "cs-ruh-nc-n0-pr-v1"
-        snapshot = json.dumps(dict(captured_at=1000, pools=[dict(pool=target, slots=1, pending=0)]))
-        for post_age, expected in ((180, target), (183, None)):
-            with self.subTest(post_age=post_age), tempfile.TemporaryDirectory() as tmp:
-                wall = [1179]  # Fresh when choose() starts.
-                sent = []
-
-                def parent_meta(ticket, *, deadline):
-                    if "key" in ticket:  # Last identity read before dispatch, or final grant check.
-                        wall[0] = 1300 if sent else 1000 + post_age
-
-                def post(path, data):
-                    self.assertEqual(path, f"/actions/workflows/{s.WORKER}/dispatches")
-                    self.assertEqual(wall[0], 1000 + post_age)
-                    sent.append(json.loads(data["inputs"]["ticket"]))
-                    return {"workflow_run_id": 111}, wall[0]
-
-                env = dict(self.env, RUNNER_TEMP=tmp, GITHUB_REPOSITORY=s.REPO,
-                           GITHUB_EVENT_NAME="pull_request_target", GITHUB_BASE_REF="4.2-dev", PR="33401",
-                           GITHUB_WORKFLOW_REF=f"{s.REPO}/{s.ENTRY}@refs/heads/main",
-                           COVERAGE_ENABLE_4_2_DEV="true", COVERAGE_CS_FIRST_POOL_ENABLED="true",
-                           COVERAGE_CS_FIRST_POOL_SNAPSHOT=snapshot)
-                with patch.dict(os.environ, env), patch.object(s.time, "time", side_effect=lambda: wall[0]), \
-                     patch.object(s, "parent_meta", side_effect=parent_meta), patch.object(s, "api", side_effect=post), \
-                     patch.object(s, "one", return_value={"object": {"sha": "b"*40}}), \
-                     patch.object(s, "reconcile_child_meta"), patch.object(s, "output") as output, \
-                     patch.object(s, "observe", return_value=(dict(self.active, runner_name=target+"-abc-runner-def"), 0)):
-                    s.choose()
-                self.assertEqual(len(sent), 1)
-                self.assertEqual(sent[0].get("scale_set"), expected)
-                for filename in ("reservation.json", "grant.json"):
-                    self.assertEqual(json.loads(Path(tmp, filename).read_text())["ticket"], sent[0])
-                placement = {"scale_set": expected} if expected else {}
-                output.assert_called_once_with(child=111, pool="cs", site="", **placement)
-
-    def test_expired_exact_target_restores_shared_queue_site_retry(self):
-        ticket = dict(parent=42, group=0, scale_set="cs-ruh-nc-n0-pr-v1")
-        first_site = s.CS_SITES[ticket["parent"] % len(s.CS_SITES)]
-
-        def reserve(t, pool, deadline):
-            if "site" not in t:
-                del t["scale_set"]  # The receipt expired before the first POST.
-                return 111, "b"*40, "first", (self.q, 50)
-            self.assertNotIn("scale_set", t)
-            self.assertEqual(t["site"], first_site)
-            job = dict(self.active, runner_name=f"cs-{first_site}-nc-n0-pr-v1-abc-runner-def")
-            return 222, "c"*40, "second", (job, 351)
-
-        with patch.object(s, "reserve", side_effect=reserve), patch.object(s.time, "sleep"), \
-             patch.object(s, "observe", side_effect=[(self.q, 350), (self.q, 3650)]), \
-             patch.object(s, "observe_cs_handoff", return_value=(self.q, 350, False)), \
-             patch.object(s, "withdraw_cs") as withdraw:
-            result = s.select_cs(ticket, True, float("inf"))
-        withdraw.assert_called_once()
-        self.assertEqual(withdraw.call_args.args[0], 111)
-        self.assertEqual(result, (222, "c"*40, "second", "cs", 50))
-
-    def test_stalled_exact_probe_falls_back_once_to_shared_after_confirmed_cancel(self):
-        target = "cs-ruh-nc-n0-pr-v1"
-        timeline = [(self.q, 1), (self.q, 31), (self.q, 33), (self.active, 401)]
-        grant, events = self.run_site_sweep(timeline, exact=target)
-        self.assertEqual(events, [("reserve", 1, "cs", target), ("cancel", 1), ("confirm", 1),
-                                  ("reserve", 2, "cs", None)])
-        self.assertEqual((grant["child"], grant["pool"]), (2, "cs"))
-        self.assertNotIn("scale_set", grant["ticket"])
-
-    def test_exact_probe_keeps_assignment_visible_at_handoff(self):
-        target = "cs-ruh-nc-n0-pr-v1"
-        assigned = dict(self.active, runner_name=target + "-abc-runner-def")
-        with patch.object(s, "observe_cs_handoff") as handoff_read:
-            grant, _ = self.run_site_sweep([(assigned, 1)], exact=target)
-            handoff_read.assert_not_called()
-            self.assertEqual(grant["child"], 1)
-        for handoff in ([(assigned, 32)], [(dict(self.q, runner_id=123), 32), (assigned, 62)]):
-            with self.subTest(handoff=handoff):
-                grant, events = self.run_site_sweep([(self.q, 1), *handoff], exact=target)
-                self.assertEqual(events, [("reserve", 1, "cs", target)])
-                self.assertEqual((grant["child"], grant["ticket"]["scale_set"]), (1, target))
-
-    def test_exact_probe_falls_back_if_assignment_never_settles(self):
-        target = "cs-ruh-nc-n0-pr-v1"
-        for partial_job in (dict(self.q, runner_id=123), dict(self.q, status="in_progress", runner_id=123)):
-            with self.subTest(job=partial_job):
-                timeline = [(partial_job, 1), (partial_job, 31), (partial_job, 36), (partial_job, 41), (self.active, 43)]
-                grant, events = self.run_site_sweep(timeline, exact=target)
-                self.assertEqual(events, [("reserve", 1, "cs", target), ("cancel", 1), ("confirm", 1),
-                                          ("reserve", 2, "cs", None)])
-                self.assertEqual(grant["child"], 2)
-
-    def test_exact_probe_does_not_replace_a_child_without_confirmed_cancel(self):
-        _, events = self.run_site_sweep([(self.q, 1), (self.q, 31)],
-                                        exact="cs-ruh-nc-n0-pr-v1",
-                                        after_cancel=ValueError("dedicated worker identity mismatch"),
-                                        expected_error=(ValueError, "worker identity mismatch"))
-        self.assertEqual([e[0] for e in events], ["reserve", "cancel", "confirm"])
-
-    def test_exact_probe_ending_before_admission_falls_back_to_shared(self):
-        target = "cs-ruh-nc-n0-pr-v1"
-        ended = dict(self.q, status="completed", conclusion="failure")
-        for timeline in ([(ended, 1), (ended, 2), (self.active, 4)],
-                         [(self.q, 1), (ended, 31), (self.active, 34)]):
-            with self.subTest(timeline=timeline):
-                grant, events = self.run_site_sweep(timeline, exact=target, cancel_code=409, after_cancel="failure")
-                self.assertEqual(events, [("reserve", 1, "cs", target), ("cancel", 1), ("confirm", 1),
-                                          ("reserve", 2, "cs", None)])
-                self.assertEqual(grant["child"], 2)
-                self.assertNotIn("scale_set", grant["ticket"])
-
-    def test_exact_deadline_does_not_require_a_queued_job(self):
-        target = "cs-ruh-nc-n0-pr-v1"
-        for job in (None, *(dict(self.q, status=status) for status in ("pending", "waiting", "requested"))):
-            with self.subTest(job=job):
-                # The API clock and job phase do not advance. The local probe deadline does.
-                timeline = [(job, 1), (job, 1), (self.active, 2)]
-                grant, events = self.run_site_sweep(timeline, exact=target)
-                self.assertEqual(events, [("reserve", 1, "cs", target), ("cancel", 1), ("confirm", 1),
-                                          ("reserve", 2, "cs", None)])
-                self.assertEqual(grant["child"], 2)
-
-    def test_exact_terminal_run_without_job_needs_no_cancel_request(self):
-        target = "cs-ruh-nc-n0-pr-v1"
-        grant, events = self.run_site_sweep([(None, 1), (self.active, 2)],
-                                            exact=target, already_ended=True)
-        self.assertEqual(events, [("reserve", 1, "cs", target), ("reserve", 2, "cs", None)])
-        self.assertEqual(grant["child"], 2)
-
-    def test_exact_cancel_503_reconciles_terminal_child_without_second_post(self):
-        target = "cs-ruh-nc-n0-pr-v1"
-        timeline = [(self.q, 1), (self.q, 31), (self.active, 34)]
-        grant, events = self.run_site_sweep(timeline, exact=target, cancel_code=503)
-        self.assertEqual(events, [("reserve", 1, "cs", target), ("cancel", 1), ("confirm", 1),
-                                  ("reserve", 2, "cs", None)])
-        self.assertEqual(grant["child"], 2)
-
-    def test_failed_exact_probe_is_revocable_without_child_output(self):
-        target = "cs-ruh-nc-n0-pr-v1"
-        posts = []
-        ticket = {}
-        now = [0]
-
-        def post(path, data):
-            posts.append(path)
-            if path == f"/actions/workflows/{s.WORKER}/dispatches":
-                ticket.update(json.loads(data["inputs"]["ticket"]))
-                return {"workflow_run_id": 111}, 50
-            self.assertEqual((path, data), ("/actions/runs/111/cancel", {}))
-            if posts.count(path) == 1:
-                raise urllib.error.HTTPError(path, 403, "forbidden", {}, None)
-            return {}, 81
-
-        def worker(run_id):
-            self.assertEqual(run_id, 111)
-            return dict(id=111, repository={"full_name": s.REPO}, run_attempt=1, status="queued",
-                        path=".github/workflows/" + s.WORKER, event="workflow_dispatch",
-                        head_branch=s.WORKER_REF, head_sha=ticket["revision"], display_title=s.title(ticket, "cs"))
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            env = {**self.env, "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(root / "outputs"), "CHILD": ""}
-            with patch.dict(os.environ, env), patch.object(s, "choose_initial_scale_set", return_value=target), \
-                 patch.object(s, "parent_meta"), patch.object(s, "one", return_value={"object": {"sha": "b"*40}}), \
-                 patch.object(s, "run", side_effect=worker), patch.object(s.time, "monotonic", side_effect=lambda: now[0]), \
-                 patch.object(s.time, "sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)), \
-                 patch.object(s, "observe", side_effect=[(self.q, 50), (self.q, 80)]), \
-                 patch.object(s, "api", side_effect=post):
-                with self.assertRaisesRegex(urllib.error.HTTPError, "403"):
-                    s.choose()
-                self.assertEqual(json.loads((root / "reservation.json").read_text())["ticket"], ticket)
-                self.assertFalse((root / "grant.json").exists())
-                self.assertFalse((root / "outputs").exists())
-                s.revoke()
-        self.assertEqual(posts, [f"/actions/workflows/{s.WORKER}/dispatches", "/actions/runs/111/cancel",
-                                 "/actions/runs/111/cancel"])
-
-    def test_shared_replacement_keeps_original_shanghai_deadline(self):
-        target = "cs-ruh-nc-n0-pr-v1"
-        timeline = [(self.q, 50), (self.q, 80), (self.q, 100),
-                    (self.q, 3649), (self.q, 3650), (self.q, 3651)]
-        grant, events = self.run_site_sweep(timeline, exact=target, enabled=False)
-        self.assertEqual(events, [("reserve", 1, "cs", target), ("cancel", 1), ("confirm", 1),
-                                  ("reserve", 2, "cs", None), ("cancel", 2), ("confirm", 2),
-                                  ("reserve", 3, "idc", None)])
-        self.assertEqual((grant["child"], grant["pool"]), (3, "idc"))
-        self.assertNotIn("scale_set", grant["ticket"])
-
-    def scenario(self, observations, cancellation, count, selected, *, attempt='1', revisions=None):
-        import tempfile, os, json
-        from pathlib import Path
-        if revisions is None:
-            revisions = ['b'*40] * (1 + int(cancellation))
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {**self.env, 'GITHUB_RUN_ATTEMPT': attempt, 'RUNNER_TEMP': tmp}), \
-             patch.object(s,'parent_meta',return_value={'head_sha':'a'*40,'head_repository':{'full_name':'fork/matrixone'}}), \
-             patch.object(s,'one',side_effect=[{'object':{'sha':sha}} for sha in revisions]), \
-             patch.object(s,'require_previous_grants_terminal') as previous, \
-             patch.object(s,'dispatch',side_effect=[(111,observations[0]),(222,None)]) as launch, \
-             patch.object(s,'observe',side_effect=observations[1:]), \
-             patch.object(s,'child_meta',return_value={'status':'completed','conclusion':'cancelled'}), \
-             patch.object(s,'api') as api, patch.object(s.time,'sleep'), patch.object(s,'output'):
-            s.choose()
-            self.assertEqual(previous.call_count, int(int(attempt) > 1))
-            self.assertEqual(launch.call_count, count)
-            self.assertEqual(api.call_count, int(cancellation))
-            if cancellation:
-                api.assert_called_once_with('/actions/runs/111/cancel', {})
-            grant=json.loads(Path(tmp,'grant.json').read_text())
-            self.assertEqual((grant['pool'],grant['child']),selected)
-            self.assertEqual(grant['ticket']['key'],s.digest(grant['nonce']))
-            self.assertEqual(grant['ticket']['attempt'],int(attempt))
-            self.assertEqual(grant['ticket']['revision'],revisions[-1])
-            self.assertEqual([call.args[2] for call in launch.call_args_list],revisions)
-
-    def test_only_the_still_queued_child_is_withdrawn(self):
-        self.scenario([(self.q,1),(self.q,3601),(self.q,3602)],True,2,('idc',222))
-
-    def test_shanghai_dispatch_recovers_ref_read_and_revokes_a_late_receipt(self):
-        deadline = s.SELECTOR_RESERVATION_SECONDS
-        for late, branch_moved, matches in (
-                (False, False, True), (True, False, True), (True, True, True), (True, True, False)):
-            now = 0
-            tickets = {}
-            events = []
-
-            def select(t, *_):
-                nonlocal now
-                now = deadline - 40
-                t.update(revision="b"*40, key=s.digest("nonce"))
-                tickets[111] = dict(t)
-                return 111, "b"*40, "nonce", "idc", 1
-
-            def get(path):
-                if path == "/actions/runs/222/attempts/1/jobs?per_page=100":
-                    events.append("identity")
-                    ticket = tickets[222] if matches else dict(tickets[222], parent=43)
-                    marker = dict(run_id=222, run_attempt=1, status="completed", conclusion="skipped",
-                                  name=s.title(ticket, "idc") + s.IDENTITY_SUFFIX)
-                    return {"total_count": 1, "jobs": [marker]}
-                self.assertEqual(path, "/git/ref/heads/main")
-                events.append("ref")
-                if events.count("ref") == 1 and not late:
-                    raise urllib.error.HTTPError(path, 503, "temporary failure", None, None)
-                return {"object": {"sha": "c"*40}}
-
-            def sleep(delay):
-                nonlocal now
-                now += delay
-
-            def metadata(run_id):
-                ticket = tickets[run_id]
-                cancelled = run_id == 111 and "withdraw" in events
-                if run_id == 222:
-                    events.append("verify")
-                    if late and events.count("verify") == 1:
-                        raise urllib.error.HTTPError("/actions/runs/222", 404, "not indexed", None, None)
-                revision = "d"*40 if run_id == 222 and branch_moved else ticket["revision"]
-                return dict(id=run_id, repository={"full_name": s.REPO}, run_attempt=1,
-                            path=".github/workflows/" + s.WORKER, event="workflow_dispatch",
-                            head_branch=s.WORKER_REF, head_sha=revision,
-                            display_title=s.title(ticket, "cs") if run_id == 111 else s.short_title(ticket),
-                            status="completed" if cancelled else "queued", conclusion="cancelled" if cancelled else None)
-
-            def post(path, data):
-                nonlocal now
-                if path == "/actions/runs/111/cancel":
-                    events.append("withdraw")
-                    return {}, 0
-                if path == "/actions/runs/222/cancel":
-                    events.append("revoke")
-                    return {}, 0
-                self.assertEqual(path, f"/actions/workflows/{s.WORKER}/dispatches")
-                self.assertLess(now, deadline)
-                self.assertEqual(data["inputs"]["pool"], "idc")
-                events.append("dispatch")
-                tickets[222] = json.loads(data["inputs"]["ticket"])
-                if late:
-                    now = deadline + 1
-                return {"workflow_run_id": 222}, 0
-
-            with self.subTest(late=late, branch_moved=branch_moved, matches=matches), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                env = {**self.env, "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(root / "outputs"), "CHILD": ""}
-                with patch.dict(os.environ, env), patch.object(s.time, "monotonic", side_effect=lambda: now), \
-                     patch.object(s.time, "sleep", side_effect=sleep), patch.object(s, "select_cs", side_effect=select), \
-                     patch.object(s, "observe", return_value=(self.q, 3601)), patch.object(s, "run", side_effect=metadata), \
-                     patch.object(s, "parent_meta"), patch.object(s, "one", side_effect=get), \
-                     patch.object(s, "api", side_effect=post):
-                    if late:
-                        with self.assertRaisesRegex(ValueError, "dispatch metadata window elapsed"):
-                            s.choose()
-                        self.assertFalse((root / "grant.json").exists())
-                        self.assertFalse((root / "outputs").exists())
-                        self.assertEqual(events, ["withdraw", "ref", "dispatch"])
-                        expected = ["withdraw", "ref", "dispatch", "verify", "verify", "identity"]
-                        if matches:
-                            s.revoke()
-                            expected.append("revoke")
-                        else:
-                            with self.assertRaisesRegex(ValueError, "dedicated worker identity mismatch"):
-                                s.revoke()
-                        self.assertEqual(events, expected)
-                    else:
-                        s.choose()
-                        grant = json.loads((root / "grant.json").read_text())
-                        self.assertEqual((grant["child"], grant["ticket"]), (222, tickets[222]))
-                        self.assertEqual(events, ["withdraw", "ref", "ref", "dispatch", "verify", "identity"])
-
-    def test_expired_shanghai_reservation_does_not_dispatch(self):
-        now = 0
-        deadline = s.SELECTOR_RESERVATION_SECONDS
-
-        def select(*_):
-            nonlocal now
-            now = deadline - 30
-            return 111, "b"*40, "nonce", "idc", 1
-
-        def withdraw(*_):
-            nonlocal now
-            now = deadline - 5
-
-        def branch_ref(path):
-            nonlocal now
-            self.assertEqual(path, "/git/ref/heads/main")
-            now += 20
-            return {"object": {"sha": "c"*40}}
-
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {**self.env, "RUNNER_TEMP": tmp}), \
-             patch.object(s.time, "monotonic", side_effect=lambda: now), \
-             patch.object(s, "select_cs", side_effect=select), patch.object(s, "withdraw_cs", side_effect=withdraw), \
-             patch.object(s, "observe", return_value=(self.q, 3601)), patch.object(s, "child_meta"), \
-             patch.object(s, "parent_meta"), patch.object(s, "one", side_effect=branch_ref), \
-             patch.object(s, "reconcile_child_meta"), \
-             patch.object(s, "api", return_value=({"workflow_run_id": 222}, 0)) as send:
-            with self.assertRaisesRegex(TimeoutError, "worker ref: phase deadline exceeded"):
-                s.choose()
-            self.assertFalse(Path(tmp, "grant.json").exists())
-        send.assert_not_called()
-
-    def test_rerun_uses_attempt_bound_grant_and_fresh_shanghai_revision(self):
-        self.scenario([(self.q,1),(self.q,3601),(self.q,3602)],True,2,('idc',222),
-                      attempt='2', revisions=['b'*40,'c'*40])
-
-    def test_assigned_during_final_read_is_never_cancelled(self):
-        self.scenario([(self.q,1),(self.q,3601),(self.active,3602)],False,1,('cs',111))
-
-    def test_queue_and_handoff_recover_without_redispatch(self):
-        unavailable = urllib.error.HTTPError("/jobs", 503, "not available", None, None)
-        unindexed = s.WorkerIdentityPending("attempt jobs returned HTTP 404")
-        self.scenario([(self.q, 1), unavailable, (self.q, 3601), unindexed, (self.active, 3602)],
-                      False, 1, ('cs', 111))
-
-    def test_unsettled_cs_reservation_hits_selection_deadline(self):
-        now = [0]
-        observation = (dict(self.q, status="pending"), 0)
-        with patch.object(s.time, "monotonic", side_effect=lambda: now[0]), \
-             patch.object(s.time, "sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)), \
-             patch.object(s, "reserve", return_value=(111, "b"*40, "nonce", observation)) as reserve, \
-             patch.object(s, "observe", return_value=observation) as observe:
-            with self.assertRaisesRegex(TimeoutError, r"CS reservation 111: selection deadline exceeded \(pending\)"):
-                s.select_cs(dict(parent=42, group=0), False, deadline=65)
-        self.assertEqual(now[0], 65)
-        self.assertEqual(observe.call_count, 2)
-        reserve.assert_called_once()
 
     def test_withdrawal_waits_for_cancellation_after_a_read_failure(self):
         path = "/actions/runs/111"
@@ -1694,146 +1201,10 @@ class Queue(unittest.TestCase):
         snapshots = [unavailable, {"status": "queued"}, {"status": "completed", "conclusion": "cancelled"}]
         with patch.object(s, "api") as post, patch.object(s, "child_meta", side_effect=snapshots) as read, \
              patch.object(s.time, "sleep") as sleep:
-            s.withdraw_cs(111, {}, "b"*40, deadline=s.time.monotonic() + 60)
+            s.withdraw(111, {}, "cs", "b"*40, deadline=s.time.monotonic() + 60)
         post.assert_called_once_with(path + "/cancel", {})
         self.assertEqual([call.args[0] for call in read.call_args_list], [111] * 3)
         self.assertEqual(sleep.call_count, 2)
-
-    def test_queued_assignment_metadata_can_settle_before_grant(self):
-        transitional = dict(self.q,runner_id=123,runner_name=self.active['runner_name'])
-        self.scenario([(self.q,1),(self.q,3601),(transitional,3602),(self.active,3603)],
-                      False,1,('cs',111))
-
-    def test_ambiguous_handoff_exhausts_bound_without_cancelling_or_granting(self):
-        import tempfile
-        transitional = dict(self.q,runner_id=123,runner_name=self.active['runner_name'])
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{**self.env,'RUNNER_TEMP':tmp}), \
-             patch.object(s,'HANDOFF_POLLS',3), patch.object(s,'parent_meta'), \
-             patch.object(s,'one',return_value={'object':{'sha':'b'*40}}), \
-             patch.object(s,'dispatch',return_value=(111,(self.q,1))), \
-             patch.object(s,'observe',side_effect=[(self.q,3601)]+[(transitional,3602)]*3), \
-             patch.object(s,'child_meta'), patch.object(s,'api') as api, patch.object(s.time,'sleep'):
-            with self.assertRaisesRegex(ValueError,'did not settle'):
-                s.choose()
-            api.assert_not_called()
-
-    def test_immediate_assignment(self):
-        self.scenario([(self.active,2)],False,1,('cs',111))
-
-    def run_site_sweep(self, observations, *, cancel_code=None, after_cancel="cancelled",
-                       expected_error=None, enabled=True, exact=None, already_ended=False):
-        events = []
-        withdrawn = set()
-        rev = "b" * 40
-        snapshots = iter(observations)
-        now = 0
-
-        def sleep(seconds):
-            nonlocal now
-            now += seconds
-
-        def reserve(ticket, pool, deadline):
-            run_id = 1 + sum(event[0] == "reserve" for event in events)
-            events.append(("reserve", run_id, pool, ticket.get("scale_set") or ticket.get("site")))
-            ticket.update(revision=rev, key=s.digest(f"test-nonce-{run_id}"))
-            return run_id, rev, f"test-nonce-{run_id}", next(snapshots) if pool == "cs" else None
-
-        def cancel(path, data):
-            run_id = int(path.split("/")[-2])
-            self.assertEqual(data, {})
-            events.append(("cancel", run_id))
-            withdrawn.add(run_id)
-            if cancel_code is not None:
-                raise urllib.error.HTTPError(path, cancel_code, "injected", {}, None)
-
-        def metadata(run_id, ticket, pool, revision):
-            self.assertEqual(pool, "cs")
-            self.assertEqual(revision, rev)
-            self.assertEqual(ticket["key"], s.digest(f"test-nonce-{run_id}"))
-            if already_ended and run_id == 1:
-                return dict(status="completed", conclusion="failure")
-            if run_id in withdrawn:
-                events.append(("confirm", run_id))
-                if isinstance(after_cancel, Exception):
-                    raise after_cancel
-                if after_cancel == "in_progress":
-                    return dict(status="in_progress", conclusion=None)
-                return dict(status="completed", conclusion=after_cancel)
-            return dict(status="queued")
-
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
-                **self.env, "RUNNER_TEMP": tmp, "COVERAGE_CS_SITE_RETRY": "true" if enabled else "false",
-        }), patch.object(s, "choose_initial_scale_set", return_value=exact), patch.object(s, "reserve", side_effect=reserve), \
-             patch.object(s, "observe", side_effect=lambda *_, **__: next(snapshots)), \
-             patch.object(s, "parent_meta"), patch.object(s, "child_meta", side_effect=metadata), \
-             patch.object(s, "api", side_effect=cancel), patch.object(s, "output"), \
-             patch.object(s.time, "monotonic", side_effect=lambda: now), patch.object(s.time, "sleep", side_effect=sleep):
-            if expected_error is not None:
-                with self.assertRaisesRegex(*expected_error):
-                    s.choose()
-                self.assertFalse(Path(tmp, "grant.json").exists())
-                return None, events
-            s.choose()
-            return json.loads(Path(tmp, "grant.json").read_text()), events
-
-    def test_stalled_shared_queue_tries_one_site_after_confirmed_cancellation(self):
-        grant, events = self.run_site_sweep([(self.q, 1), (self.q, 301), (self.q, 302), (self.active, 321)])
-        self.assertEqual(events, [("reserve", 1, "cs", None), ("cancel", 1), ("confirm", 1),
-                                  ("reserve", 2, "cs", "mnl2")])
-        self.assertEqual((grant["child"], grant["ticket"]["site"], grant["pool"]), (2, "mnl2", "cs"))
-
-    def test_site_retry_does_not_cancel_when_runner_appears_in_final_read(self):
-        for tail in ([(self.active, 302)],
-                     [(dict(self.q, runner_id=2), 302), (self.active, 333)]):
-            with self.subTest(tail=tail):
-                grant, events = self.run_site_sweep([(self.q, 1), (self.q, 301), *tail])
-                self.assertEqual(events, [("reserve", 1, "cs", None)])
-                self.assertEqual(grant["child"], 1)
-
-    def test_site_retry_does_not_replace_unconfirmed_cancellation(self):
-        grant, events = self.run_site_sweep([(self.q, 1), (self.q, 301), (self.q, 302)],
-                                            after_cancel="failure",
-                                            expected_error=(ValueError, "did not acknowledge withdrawal"))
-        self.assertEqual(events, [("reserve", 1, "cs", None), ("cancel", 1), ("confirm", 1)])
-        self.assertIsNone(grant)
-
-    def test_site_sweep_reconciles_cancel_conflict_before_replacement(self):
-        queue = [(self.q, 1), (self.q, 301), (self.q, 302)]
-        grant, events = self.run_site_sweep([*queue, (self.active, 321)], cancel_code=409)
-        self.assertEqual(events, [("reserve", 1, "cs", None), ("cancel", 1), ("confirm", 1),
-                                  ("reserve", 2, "cs", "mnl2")])
-        self.assertEqual(grant["child"], 2)
-        for code, status, error in (
-                (409, "in_progress", (ValueError, "cancellation not confirmed")),
-                (409, "success", (ValueError, "did not acknowledge withdrawal")),
-                (409, ValueError("identity mismatch"), (ValueError, "identity mismatch")),
-                (403, "cancelled", (urllib.error.HTTPError, "403"))):
-            with self.subTest(code=code, status=status):
-                grant, events = self.run_site_sweep(queue, cancel_code=code,
-                                                    after_cancel=status, expected_error=error)
-                self.assertIsNone(grant)
-                self.assertEqual([e for e in events if e[0] != "confirm"],
-                                 [("reserve", 1, "cs", None), ("cancel", 1)])
-                self.assertEqual(("confirm", 1) in events, code == 409)
-
-    def test_unsuccessful_site_sweep_returns_to_shared_queue_and_keeps_shanghai_deadline(self):
-        observations = [(self.q, 1), (self.q, 301), (self.q, 302)]
-        for queued in (310, 410, 510, 610):
-            observations.extend((self.q, now) for now in (queued, queued + 90, queued + 91))
-        observations.extend((self.q, now) for now in (710, 3600, 3601, 3602))
-        grant, events = self.run_site_sweep(observations)
-        expected = [("reserve", 1, "cs", None)]
-        for run_id, site in enumerate(("mnl2", "ruh", "mty", "jed", None), 2):
-            expected += [("cancel", run_id-1), ("confirm", run_id-1), ("reserve", run_id, "cs", site)]
-        expected += [("cancel", 6), ("confirm", 6), ("reserve", 7, "idc", None)]
-        self.assertEqual(events, expected)
-        self.assertEqual((grant["child"], grant["pool"]), (7, "idc"))
-        self.assertNotIn("site", grant["ticket"])
-
-    def test_default_off_does_not_retry_other_sites(self):
-        grant, events = self.run_site_sweep([(self.q, 1), (self.q, 301), (self.active, 322)], enabled=False)
-        self.assertEqual(events, [("reserve", 1, "cs", None)])
-        self.assertEqual(grant["child"], 1)
 
     def test_targeted_placement_requires_both_labels_and_the_matching_site(self):
         ticket = {"group": 0, "site": "ruh"}
@@ -1847,69 +1218,23 @@ class Queue(unittest.TestCase):
             with self.subTest(changes=changes), patch.object(s, "api", return_value=(
                     {"total_count": 1, "jobs": [worker]}, 2)):
                 if match:
-                    self.assertEqual(s.observe(12, ticket, "cs"), (worker, 2))
+                    self.assertEqual(s.observe(12, ticket, "cs"), worker)
                 else:
                     with self.assertRaisesRegex(ValueError, "outside requested CS site|wrong worker label"):
                         s.observe(12, ticket, "cs")
         with self.assertRaisesRegex(ValueError, "invalid CS site"):
             s.worker_labels("cs", "other")
 
-    def test_cs_assignment_waits_for_both_runner_fields_on_the_same_job(self):
-        ticket = {"parent": 42, "group": 0, "site": "jed"}
-        row = dict(self.active, name="cs / Coverage reservation CS group 0", run_id=12, run_attempt=1,
-                   labels=s.worker_labels("cs", "jed"))
-        initial = (dict(row, status="queued", runner_id=0, runner_name=""), 1)
-        for missing in ({"runner_id": 0}, {"runner_name": None}):
-            with self.subTest(missing=missing), \
-                 patch.object(s, "reserve", return_value=(12, "b"*40, "nonce", initial)) as reserve, \
-                 patch.object(s, "api", side_effect=[
-                     ({"total_count": 1, "jobs": [dict(row, **missing)]}, 31),
-                     ({"total_count": 1, "jobs": [row]}, 36),
-                 ]) as requests, patch.object(s.time, "sleep") as sleep:
-                result = s.select_cs(ticket, False, s.time.monotonic() + 60)
-            self.assertEqual(result, (12, "b"*40, "nonce", "cs", 1))
-            reserve.assert_called_once()
-            self.assertEqual(sleep.call_count, 2)
-            self.assertEqual([call.args for call in requests.call_args_list],
-                             [("/actions/runs/12/attempts/1/jobs?per_page=100",)] * 2)
-
-        # A present runner from the wrong site is a verified mismatch even
-        # when its ID is still missing.
-        row.update(runner_id=0, runner_name="cs-ruh-nc-n0-pr-v1-abc-runner-def")
-        with patch.object(s, "api", return_value=({"total_count": 1, "jobs": [row]}, 31)), \
-             patch.object(s.time, "sleep") as sleep:
-            with self.assertRaisesRegex(ValueError, "outside requested CS site"):
-                s.read_worker("CS reservation", s.observe, 12, ticket, "cs")
-        sleep.assert_not_called()
-
-    def test_unchanged_cs_queue_uses_the_current_server_date_for_timeout(self):
-        ticket = {"parent": 42, "group": 0}
-        row = dict(self.q, name="cs / Coverage reservation CS group 0", run_id=12, run_attempt=1,
-                   labels=s.worker_labels("cs"))
-        path = "/actions/runs/12/attempts/1/jobs?per_page=100"
-        original = "Sat, 28 Nov 2026 00:00:00 GMT"
-        queued_at = s.parsedate_to_datetime(original).timestamp()
-        response = BytesIO(json.dumps({"total_count": 1, "jobs": [row]}).encode())
-        response.headers = {"Date": original, "ETag": '"queued"'}
-        opener = Mock()
-        opener.open.side_effect = [response, urllib.error.HTTPError(
-            path, 304, "Not Modified", {"Date": "Sat, 28 Nov 2026 01:00:00 GMT"}, None)]
-        with patch.dict(os.environ, ACTIONS_TOKEN="test-token"), \
-             patch.object(s, "reserve", return_value=(12, "b"*40, "nonce", (row, queued_at))), \
-             patch.object(s.urllib.request, "build_opener", return_value=opener), patch.object(s.time, "sleep"):
-            self.assertEqual(s.select_cs(ticket, False, s.time.monotonic() + 60),
-                             (12, "b"*40, "nonce", "idc", queued_at))
-        self.assertEqual(opener.open.call_args.args[0].get_header("If-none-match"), '"queued"')
-
     def test_empty_dispatch_response_reconciles_on_same_worker_ref_without_second_post(self):
         t = dict(parent=1, attempt=1, group=1, head='a'*40, key='b'*64)
         remember = Mock()
         with patch.object(s, 'WORKER_REF', 'staging'), patch.object(s, 'parent_meta'), \
              patch.object(s, 'child_meta'), patch.object(s, 'api', return_value=({},0)) as post, \
-             patch.object(s, 'observe', return_value=(None, 0)), \
+             patch.object(s, 'observe', return_value=None), \
              patch.object(s, 'one', return_value={'workflow_runs':[{'id':123,'display_title':s.title(t,'cs')}]}) as get:
-            self.assertEqual(s.dispatch(t,'cs','c'*40,float('inf'), remember=remember),(123,(None,0)))
-            remember.assert_called_once_with(123)
+            selected = s.dispatch(t, lambda _: (s.capacity.LABEL, float('inf')), 'c'*40, float('inf'), remember=remember)
+            self.assertEqual(selected, (123, "cs", None, ANY))
+            remember.assert_called_once_with(123, "cs")
             self.assertEqual(post.call_count,1)
             self.assertEqual(post.call_args.args[1]['ref'],'staging')
             self.assertIn('branch=staging',get.call_args.args[0])
@@ -2004,16 +1329,573 @@ class Queue(unittest.TestCase):
         selector, collector = wf.split('  collect:\n')
         for name in (s.GRANT_STEP, s.WAIT_STEP, s.REVOKE_STEP):
             self.assertEqual(selector.count(f'name: {name}\n'), 1)
-        self.assertLess(selector.index('coverage_standby.py choose'), selector.index('coverage_standby.py wait'))
+        self.assertLess(selector.index('scripts.coverage_standby choose'), selector.index('scripts.coverage_standby wait'))
         revoke = selector.split(f'name: {s.REVOKE_STEP}\n')[1]
         self.assertIn("always() && steps.wait.outcome != 'success'", revoke)
         self.assertIn("steps.select.outputs.child != '' || steps.select.outcome == 'failure'", revoke)
         self.assertIn('timeout-minutes: 2', revoke)
-        self.assertIn('coverage_standby.py revoke', revoke)
+        self.assertIn('scripts.coverage_standby revoke', revoke)
         self.assertIn('real-pr-retry-', selector)
-        self.assertNotIn('coverage_standby.py wait', collector)
+        self.assertNotIn('scripts.coverage_standby wait', collector)
         self.assertIn('actions: read', collector)
-        self.assertGreater(85*60, s.WAIT)
+        self.assertLess(s.CAPACITY_RECHECK_SECONDS, s.SELECTOR_RESERVATION_SECONDS)
+
+
+
+
+class QueueRecovery(unittest.TestCase):
+    primary = "cs-mty-nc-n1-pr-v1"
+    alternate = "cs-ruh-nc-n0-pr-v1"
+
+    def run_case(self, initial, *, offers=(), assignments=(), snapshot_delay=0, retry_after=None, job_state=None,
+                 cancel_errors=(), cancel_delay=0, dispatch_error=None, winner=52, error=None, cleanup=False,
+                 group=1, sibling_steps=(), placement_time="1000", attempt=1, ref_cooldown=0, parent_ends_at=None,
+                 parent_cooldowns=()):
+        now = 1000
+        next_request = 0
+        parent_cooldown = 0
+        parent_cooldowns = iter(parent_cooldowns)
+        rejected_payload = None
+        events, children, cancellations = [], {}, {}
+        offers = iter(offers)
+        cancel_errors = iter(cancel_errors)
+        sibling_steps = iter(sibling_steps)
+        assignments = dict(assignments)
+        parent = dict(id=42, run_attempt=attempt, repository={"full_name": s.REPO}, path=s.ENTRY,
+                      event="pull_request_target", head_repository={"full_name": "fork/matrixone"},
+                      head_sha="a" * 40, status="in_progress", conclusion=None)
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def request(path, data=None, cache=None):
+            nonlocal next_request, rejected_payload, ref_cooldown, parent_cooldown
+            self.assertGreaterEqual(now, next_request, "request during GitHub cooldown")
+            if path == "/git/ref/heads/main":
+                if ref_cooldown:
+                    delay, ref_cooldown = ref_cooldown, 0
+                    next_request = now + delay
+                    raise urllib.error.HTTPError(path, 429, "throttled", {"Retry-After": str(delay)}, None)
+                return {"object": {"sha": "b" * 40}}, now
+            if path == "/actions/runs/42":
+                if parent_cooldown:
+                    delay, parent_cooldown = parent_cooldown, 0
+                    next_request = now + delay
+                    raise urllib.error.HTTPError(path, 429, "throttled", {"Retry-After": str(delay)}, None)
+                if parent_ends_at is not None and now >= 1000 + parent_ends_at:
+                    return dict(parent, status="completed", conclusion="cancelled"), now
+                return parent, now
+            if path == "/actions/runs/42/artifacts?per_page=100&page=1":
+                events.append(("previous grants",))
+                return {"artifacts": []}, now
+            if path == f"/actions/runs/42/attempts/{attempt}/jobs?per_page=100&page=1":
+                events.append(("sibling",))
+                outcome = next(sibling_steps)
+                if isinstance(outcome, urllib.error.HTTPError):
+                    next_request = now + int((outcome.headers or {}).get("Retry-After", 0))
+                    raise outcome
+                jobs = [] if outcome is None else [dict(name=f"Route Coverage group {1-group} / GROUP{1-group}",
+                    run_id=42, run_attempt=attempt, status="in_progress", conclusion=None,
+                    steps=[dict(name=s.GRANT_STEP, conclusion=None if outcome == "pending" else outcome)])]
+                return {"jobs": jobs}, now
+            if path == f"/actions/workflows/{s.WORKER}/dispatches":
+                child = 51 + len(children)
+                if child == 52 and dispatch_error is not None and ("dispatch error", child) not in events:
+                    events.append(("dispatch error", child))
+                    rejected_payload = json.loads(data["inputs"]["ticket"])
+                    if isinstance(dispatch_error, urllib.error.HTTPError):
+                        next_request = now + int((dispatch_error.headers or {}).get("Retry-After", 0))
+                    raise dispatch_error
+                ticket = json.loads(data["inputs"]["ticket"])
+                if child == 52 and rejected_payload is not None:
+                    self.assertEqual({k: v for k, v in ticket.items() if k != "scale_set"},
+                                     {k: v for k, v in rejected_payload.items() if k != "scale_set"})
+                pool = data["inputs"]["pool"]
+                label, = s.worker_labels(pool, scale_set=ticket.get("scale_set"))
+                events.append(("dispatch", child, label))
+                children[child] = (ticket, pool, label, now)
+                return {"workflow_run_id": child}, now
+            child = int(path.split("/")[3])
+            ticket, pool, label, dispatched_at = children[child]
+            if path.endswith("/cancel"):
+                if failure := next(cancel_errors, None):
+                    code, delay = failure
+                    events.append(("rejected", child))
+                    next_request = now + delay
+                    raise urllib.error.HTTPError(path, code, "injected", {"Retry-After": str(delay)} if delay else {}, None)
+                events.append(("cancel", child))
+                cancellations[child] = now
+                return {}, now
+            cancelled = child in cancellations and now - cancellations[child] >= cancel_delay
+            elapsed = now - dispatched_at
+            assigned = elapsed >= assignments.get(child, float("inf"))
+            fields = job_state(child, elapsed) if job_state else {}
+            status = (fields or {}).get("status", "in_progress" if assigned else "queued")
+            if "/jobs?" in path:
+                if retry_after is not None and child == 51:
+                    start, cooldown = retry_after
+                    if elapsed == start:
+                        events.append(("429", child))
+                        next_request = now + cooldown
+                        raise urllib.error.HTTPError(path, 429, "Too Many Requests", {"Retry-After": str(cooldown)}, None)
+                runner = label if label != s.capacity.LABEL else self.alternate
+                job = dict(id=child * 10, name=f"Coverage reservation {pool.upper()} group {group}",
+                           run_id=child, run_attempt=1, labels=[label], conclusion=None,
+                           status="completed" if cancelled else status,
+                           runner_id=child if assigned else 0, runner_name=f"{runner}-abc-runner-def" if assigned else "")
+                rows = [{**job, **fields}] if fields is not None else []
+                return {"jobs": rows, "total_count": len(rows)}, now
+            if cancelled or status == "completed":
+                events.append(("terminal", child))
+            return dict(id=child, repository={"full_name": s.REPO}, run_attempt=1,
+                        path=f".github/workflows/{s.WORKER}", event="workflow_dispatch", head_branch="main",
+                        head_sha="b" * 40, display_title=s.title(ticket, pool),
+                        status="completed" if cancelled else status), now
+
+        def refresh(config, **options):
+            nonlocal parent_cooldown
+            parent_cooldown = next(parent_cooldowns, 0)
+            events.append(("refresh",))
+            latest = max(children, default=None)
+            held = (children[latest][2],) if latest is not None and ("terminal", latest) not in events else ()
+            self.assertEqual(options, {"placement": True, "exclude": held})
+            sleep(snapshot_delay)
+            return {"pools": [{"pool": label, "slots": 0, "pending": 0, **(offer if isinstance(offer, dict) else {"slots": offer})}
+                              for label, offer in next(offers, [])]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT=str(attempt), GROUP=str(group), HEAD="a" * 40,
+                       SOURCE="fork/matrixone", PR="33174", COVERAGE_INITIAL_LABEL=initial,
+                       COVERAGE_PLACEMENT_CAPTURED_AT=placement_time, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(root / "outputs"),
+                       GITHUB_ENV=str(root / "env"), COVERAGE_API_RETRY_AT="0")
+            with patch.dict(os.environ, env), patch.object(s, "api", side_effect=request), \
+                 patch.object(s.time, "time", side_effect=lambda: now), \
+                 patch.object(s.time, "monotonic", side_effect=lambda: now), patch.object(s.time, "sleep", side_effect=sleep), \
+                 patch.object(s.capacity, "snapshot", side_effect=refresh):
+                if error is not None:
+                    with self.assertRaisesRegex(*error):
+                        s.choose()
+                    self.assertFalse((root / "grant.json").exists())
+                    self.assertFalse((root / "outputs").exists())
+                    if cleanup:
+                        if (root / "env").exists():
+                            os.environ.update(line.split("=", 1) for line in (root / "env").read_text().splitlines())
+                        s.revoke()
+                else:
+                    s.choose()
+                    grant = json.loads((root / "grant.json").read_text())
+                    self.assertEqual(grant["child"], winner)
+                    self.assertEqual(grant["ticket"], children[winner][0])
+                    self.assertEqual(grant["pool"], children[winner][1])
+                    self.assertEqual(json.loads((root / "reservation.json").read_text()), grant)
+                    self.assertEqual(s.digest(grant["nonce"]), grant["ticket"]["key"])
+        return events
+
+    def test_waiting_group_moves_only_after_its_first_reservation_is_terminal(self):
+        for primary, offers, replacement in (
+            (self.primary, [(self.primary, 0), (self.alternate, 1)], self.alternate),
+            (s.capacity.SHANGHAI, [(self.primary, 2)], self.primary),
+            ("", [(self.alternate, 1)], self.alternate),
+        ):
+            with self.subTest(primary=primary, replacement=replacement):
+                self.assertEqual(self.run_case(primary, offers=[offers], assignments=[(52, 0)]), [
+                    ("dispatch", 51, primary or s.capacity.LABEL), ("refresh",), ("cancel", 51),
+                    ("terminal", 51), ("dispatch", 52, replacement),
+                ])
+
+    def test_assignment_before_withdrawal_wins(self):
+        checkpoint = s.POOL_WAIT_SECONDS
+        for assigned_at, pending_at, refresh in (
+                (checkpoint, checkpoint, []),
+                (checkpoint + 5, checkpoint + 5, [("refresh",)]),
+                (checkpoint + 24, checkpoint + 4, [("refresh",)])):
+            with self.subTest(assigned_at=assigned_at):
+                self.assertEqual(self.run_case(
+                    self.primary, offers=[[(self.alternate, 1)]], snapshot_delay=5,
+                    job_state=lambda child, t: {"runner_id": child} if pending_at <= t < assigned_at else {},
+                    assignments=[(51, assigned_at)], winner=51,
+                ), [("dispatch", 51, self.primary), *refresh])
+
+    def test_replacement_waits_for_delayed_cancellation_confirmation(self):
+        first = [("dispatch", 51, self.primary), ("refresh",), ("cancel", 51)]
+        third = "cs-jed-nc-n1-pr-v1"
+        for delay, available, target in (
+                (75, [(third, 1)], third),
+                (75, [(self.primary, {"idle": 1}), (third, 1)], self.primary),
+                (75, [(self.primary, 1)], self.primary),
+                (s.CANCEL_CONFIRM_SECONDS, [], s.capacity.LABEL),
+                (s.CANCEL_CONFIRM_SECONDS + 1, [], None)):
+            expected_error = None if target else (ValueError, "termination not confirmed")
+            with self.subTest(delay=delay):
+                events = self.run_case(self.primary, group=0, offers=[[(self.alternate, 1)], available],
+                                       cancel_delay=delay, assignments={52: 0}, error=expected_error)
+                expected = [("terminal", 51), ("refresh",), ("dispatch", 52, target)] if target else []
+                self.assertEqual(events, first + expected)
+
+    def test_recovered_pools_remain_eligible_within_the_reservation_limit(self):
+        pools = [self.primary, self.alternate, self.primary, self.alternate]
+        offers = [[(pool, {"idle": 1})] for pool in pools[1:]]
+        expected = []
+        for child, pool in enumerate(pools, 51):
+            expected.append(("dispatch", child, pool))
+            if child < 54:
+                expected.extend([("refresh",), ("cancel", child), ("terminal", child)])
+        # A fifth offer must not withdraw the fourth worker while it provisions.
+        self.assertEqual(self.run_case(self.primary, offers=offers + [[(self.primary, 1)]],
+                                      assignments=[(54, 35 * 60)], winner=54), expected)
+
+    def test_two_cold_pools_keep_separate_reservations_and_split_a_shared_pool(self):
+        both = [(self.primary, 1), (self.alternate, 1)]
+        receipt = {"pools": [{"pool": pool, "slots": n, "pending": 0} for pool, n in both]}
+        targets = s.capacity.placement_labels(receipt, 42)
+        self.assertCountEqual(targets, [self.primary, self.alternate])
+        for group, target in enumerate(targets):
+            for initial in (self.primary, self.alternate):
+                with self.subTest(group=group, initial=initial):
+                    expected = [("dispatch", 51, initial), ("refresh",)]
+                    if initial != target:
+                        expected += [("cancel", 51), ("terminal", 51), ("dispatch", 52, target), ("refresh",)]
+                    events = self.run_case(initial, offers=[both, both], assignments={51: 240, 52: 240},
+                                           group=group, sibling_steps=["pending"] * 2,
+                                           winner=51 if initial == target else 52)
+                    self.assertEqual(events, expected)
+
+    def test_cold_start_has_time_to_register_and_a_stalled_start_can_move(self):
+        from scripts.test_coverage_cs_capacity import site_reader
+
+        for bound, free, desired, starts_in, next_start, winner in (
+                (1, 0, 1, 240, None, 51), (0, 80, 1, 240, None, 51), (1, 0, 2, 240, None, 51),
+                (0, 0, 1, None, 0, 52), (1, 0, 2, None, 0, 52), (0, 80, 1, None, 1320, 52)):
+            with self.subTest(bound=bound, free=free, desired=desired, starts_in=starts_in, next_start=next_start):
+                rows = s.capacity.collect_site("mty", site_reader("mty", [free], limit=desired, replicas=desired,
+                    runner_bound=bound, runner_states=[{"phase": "Pending", "ready": False}]))
+                first = [(self.primary, rows[0]), (self.alternate, 1)]
+                # A third cold site also has room. Starting over there would time out the 22-minute worker.
+                later = [(self.alternate, {"pending": 1, "slots": 1, "provisioning": True}),
+                         (self.primary, 1), ("cs-jed-nc-n1-pr-v1", 1)]
+                assignments = {51: starts_in} if starts_in else {52: next_start}
+                events = self.run_case(self.primary, offers=[first, first] + [later] * 5,
+                                       assignments=assignments, winner=winner)
+                moves = [e for e in events if e[0] in ("cancel", "dispatch")]
+                self.assertEqual(moves, [("dispatch", 51, self.primary)] + (
+                    [("cancel", 51), ("dispatch", 52, self.alternate)] if winner == 52 else []))
+                first_cancel = events.index(("cancel", 51)) if winner == 52 else len(events)
+                self.assertEqual(events[:first_cancel].count(("refresh",)), 2 if winner == 52 and (bound or free) else 1)
+
+    def test_blocked_target_can_return_to_a_recovered_cold_pool(self):
+        from scripts.test_coverage_cs_capacity import site_reader
+
+        backoff = {"phase": "Pending", "containerStatuses": [{"state": {"waiting": {"reason": "ImagePullBackOff"}}}]}
+        for free in (0, 80):
+            with self.subTest(free=free):
+                failed, = s.capacity.collect_site("ruh", site_reader("ruh", [free], node_id=0, replicas=1,
+                                                                     pod_statuses=[backoff]))
+                self.assertEqual(failed["slots"], free // 80)
+                offers = [[(self.primary, 0), (self.alternate, 1)], [(self.primary, 1), (self.alternate, failed)]]
+                events = self.run_case(self.primary, offers=offers, assignments=[(53, 0)], winner=53)
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], [self.primary, self.alternate, self.primary])
+
+    def test_overbooked_replacement_can_finish_registering_or_return_to_a_recovered_pool(self):
+        from scripts.test_coverage_cs_capacity import site_reader
+
+        row, = s.capacity.collect_site("ruh", site_reader("ruh", [0], node_id=0, replicas=2, limit=2,
+                                       runner_bound=1, runner_states=[{"phase": "Pending", "ready": False}]))
+        pressure = [(self.primary, 1), (self.alternate, row)]
+        for assignment, winner, routes in (
+                (240, 52, [self.primary, self.alternate]), (None, 53, [self.primary, self.alternate, self.primary])):
+            with self.subTest(assignment=assignment):
+                events = self.run_case(self.primary, offers=[[(self.alternate, 1)], pressure, pressure],
+                                       assignments={winner: assignment or 0}, winner=winner)
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], routes)
+                self.assertEqual(events.count(("refresh",)), 2 if assignment else 3)
+
+    def test_unregistered_replacement_can_finish_or_yield_to_another_cold_pool(self):
+        from scripts.test_coverage_cs_capacity import site_reader
+
+        creating = {"phase": "Pending", "containerStatuses": [
+            {"name": "runner", "state": {"waiting": {"reason": "ContainerCreating"}}}]}
+        held, = s.capacity.collect_site("ruh", site_reader("ruh", [0], node_id=0, replicas=1, pod_statuses=[creating]))
+        third = "cs-mnl2-nc-n1-pr-v1"
+        for winner, delay in ((52, 22 * 60), (53, 0)):
+            with self.subTest(winner=winner):
+                offers = chain([[(self.alternate, 1)]], repeat([(self.alternate, held), (third, 1)]))
+                events = self.run_case(self.primary, offers=offers, assignments={winner: delay}, winner=winner)
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"],
+                                 [self.primary, self.alternate] + ([third] if winner == 53 else []))
+
+    def test_two_groups_split_cold_offers_after_shared_or_exact_reservations(self):
+        offers = [(self.primary, 1), (self.alternate, 1)]
+        for held in (s.capacity.LABEL, "cs-jed-nc-n1-pr-v1"):
+            with self.subTest(held=held):
+                targets = []
+                for group in (0, 1):
+                    events = self.run_case(held, offers=[offers], assignments={52: 0}, group=group)
+                    self.assertNotIn(("sibling",), events)
+                    targets.append(events[-1][-1])
+                self.assertCountEqual(targets, [self.primary, self.alternate])
+
+    def test_one_idle_runner_is_used_by_the_waiting_group(self):
+        for idle, peer, target in ((1, ("pending",), self.alternate), (1, ("success",), self.primary),
+                                   (1, (None,), self.primary), (2, (), self.primary)):
+            with self.subTest(idle=idle, peer=peer):
+                mixed = [(self.primary, {"idle": idle}), (self.alternate, 1)]
+                events = self.run_case(s.capacity.LABEL, offers=[mixed], assignments={52: 0}, sibling_steps=peer)
+                self.assertEqual(events[-1], ("dispatch", 52, target))
+                self.assertEqual(events.count(("sibling",)), len(peer))
+
+    def test_stalled_group_takes_spare_capacity_while_its_peer_is_registering(self):
+        spare = "cs-mnl2-nc-n2-pr-v1"
+        first = [(p, {self.primary: 2, self.alternate: 1}.get(p, 0)) for p in s.capacity.POOLS]
+        for remaining in (0, 1):
+            with self.subTest(stalled_pool_slots=remaining):
+                offers = {self.primary: {"provisioning": True}, self.alternate: remaining, spare: 1}
+                later = [(p, offers.get(p, 0)) for p in s.capacity.POOLS]
+                events = self.run_case(self.alternate, offers=[first] + [later] * 6, assignments={52: 180},
+                                       sibling_steps=["pending"] * 6)
+                self.assertEqual(events, [("dispatch", 51, self.alternate), ("refresh",), ("refresh",),
+                                          ("cancel", 51), ("terminal", 51), ("dispatch", 52, spare)])
+
+    def test_bound_runner_can_register_during_node_maintenance(self):
+        from scripts.test_coverage_cs_capacity import site_reader
+
+        for node, keep in (({"cordoned": True}, True), ({"taints": [{"key": "drain", "effect": "NoSchedule"}]}, True),
+                           ({"taints": [{"key": "evict", "effect": "NoExecute"}]}, False),
+                           ({"cordoned": True, "ready": False}, False)):
+            with self.subTest(node=node):
+                row, = s.capacity.collect_site("mty", site_reader("mty", [160], replicas=1, runner_bound=1, **node))
+                self.assertEqual(s.capacity.net_slots(row), 0)
+                events = self.run_case(self.primary, offers=[[(self.primary, row), (self.alternate, 1)]],
+                                       assignments={51: 240, 52: 0}, winner=51 if keep else 52)
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"],
+                                 [self.primary] if keep else [self.primary, self.alternate])
+
+    def test_queued_group_can_use_capacity_that_returns_after_multiple_checks(self):
+        for initial in (self.primary, s.capacity.LABEL):
+            with self.subTest(initial=initial):
+                self.assertEqual(self.run_case(initial, offers=[[], [], [(self.alternate, 1)]], assignments=[(52, 0)]), [
+                    ("dispatch", 51, initial), ("refresh",), ("refresh",), ("refresh",),
+                    ("cancel", 51), ("terminal", 51), ("dispatch", 52, self.alternate),
+                ])
+
+    def test_only_an_ended_reservation_falls_back_to_an_unverified_shared_queue(self):
+        self.assertEqual(self.run_case(self.primary, assignments=[(52, 0)],
+                                      job_state=lambda child, t: {"status": "completed"} if child == 51 and t >= 30 else {}), [
+            ("dispatch", 51, self.primary), ("terminal", 51), ("refresh",), ("dispatch", 52, s.capacity.LABEL),
+        ])
+
+    def test_terminal_worker_can_retry_its_pool_when_other_capacity_is_spent(self):
+        shared = s.capacity.LABEL
+        for group, peer, spare, expected in (
+                (0, (), [], self.primary),
+                (0, (), [(self.alternate, 1)], self.alternate),
+                (1, ("pending",), [(self.alternate, 1)], self.primary),
+                (1, ("success",), [(self.alternate, 1)], self.alternate)):
+            with self.subTest(group=group, peer=peer, spare=spare):
+                events = self.run_case(shared, group=group, sibling_steps=peer, winner=53,
+                                       offers=[[(self.primary, 2)], [(self.primary, {"idle": 1}), *spare]],
+                                       job_state=lambda child, t: {"status": "completed"} if child == 52 and t >= 30 else {},
+                                       assignments={53: 15})
+                self.assertEqual([event for event in events if event[0] in ("dispatch", "cancel", "terminal")], [
+                    ("dispatch", 51, shared), ("cancel", 51), ("terminal", 51), ("dispatch", 52, self.primary),
+                    ("terminal", 52), ("dispatch", 53, expected),
+                ])
+
+    def test_shared_reservation_stays_queued_while_capacity_is_unknown(self):
+        shared = s.capacity.LABEL
+        # Two production waits, plus an assignment during the last polling interval.
+        for delay in (25 * 60 + 11, 58 * 60 + 9, s.SELECTOR_RESERVATION_SECONDS - 13):
+            with self.subTest(delay=delay):
+                events = self.run_case(shared, assignments={51: delay}, winner=51)
+                self.assertEqual([e for e in events if e[0] != "refresh"], [("dispatch", 51, shared)])
+        events = self.run_case(shared, error=(TimeoutError, "within its queue budget"), cleanup=True)
+        self.assertEqual([e for e in events if e[0] != "refresh"], [("dispatch", 51, shared), ("cancel", 51)])
+        self.assertLessEqual(events.count(("refresh",)), s.SELECTOR_RESERVATION_SECONDS // s.CAPACITY_RECHECK_SECONDS)
+
+    def test_long_queue_can_take_a_cold_slot_before_its_original_runner_starts(self):
+        offers = chain(repeat([], 6), [[(self.alternate, 1)]])
+        events = self.run_case(s.capacity.LABEL, offers=offers, assignments={51: 42 * 60, 52: 0})
+        self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], [s.capacity.LABEL, self.alternate])
+
+    def test_failed_group_retry_dispatches_directly_to_current_capacity(self):
+        events = self.run_case(s.capacity.LABEL, attempt=2, offers=[[(self.alternate, 2)]],
+                               assignments={51: 0}, winner=51)
+        self.assertEqual(events, [("previous grants",), ("refresh",), ("dispatch", 51, self.alternate)])
+
+    def test_shared_preflight_expires_before_dispatch(self):
+        shared = s.capacity.LABEL
+        for age, expected in (
+                (s.FIRST_POOL_MAX_AGE, [("dispatch", 51, shared)]),
+                (s.FIRST_POOL_MAX_AGE + 1, [("refresh",), ("dispatch", 51, self.alternate)]),
+                (-1, [("refresh",), ("dispatch", 51, self.alternate)])):
+            with self.subTest(age=age):
+                self.assertEqual(self.run_case(shared, placement_time=str(1000 - age), group=0,
+                                               offers=[[(self.alternate, 1)]], assignments={51: 0}, winner=51),
+                                 expected)
+
+    def test_preflight_expires_while_reading_worker_revision(self):
+        for delay, age in ((240, 0), (2, s.FIRST_POOL_MAX_AGE - 1)):
+            with self.subTest(delay=delay):
+                self.assertEqual(self.run_case(self.primary, group=0, placement_time=str(1000 - age),
+                                               ref_cooldown=delay, offers=[[(self.alternate, 1)]],
+                                               assignments={51: 0}, winner=51),
+                                 [("refresh",), ("dispatch", 51, self.alternate)])
+
+    def test_parent_cooldown_cannot_dispatch_an_expired_offer(self):
+        for delays, target, scans in (((2,), self.primary, 1), ((60,), self.alternate, 2),
+                                      ((60, 60), s.capacity.LABEL, 2)):
+            with self.subTest(delays=delays):
+                events = self.run_case(s.capacity.LABEL, placement_time="0", parent_cooldowns=delays,
+                                       offers=[[(self.primary, 2)], [(self.alternate, 2)]],
+                                       assignments={51: 0}, winner=51)
+                self.assertEqual(events, [("refresh",)] * scans + [("dispatch", 51, target)])
+
+    def test_stopped_parent_cannot_dispatch_after_placement_reads(self):
+        one = [(p, int(p == self.primary)) for p in s.capacity.POOLS]
+        for offers, scan_seconds, stop_at in (([[(self.primary, 2)]], 11, 3), ([one, one], 0, 30),
+                                             ([one, one], 11, 75)):
+            with self.subTest(scan_seconds=scan_seconds, stop_at=stop_at):
+                throttle = urllib.error.HTTPError("/jobs", 429, "throttled", {"Retry-After": "60"}, None)
+                events = self.run_case(self.alternate, placement_time="0", offers=offers, snapshot_delay=scan_seconds,
+                                       sibling_steps=[throttle, "success"], parent_ends_at=stop_at,
+                                       assignments={51: 0}, error=(ValueError, "not active"))
+                self.assertFalse(any(event[0] == "dispatch" for event in events))
+
+    def test_shanghai_keeps_its_place_while_cs_is_full(self):
+        full = [(label, 0) for label in s.capacity.POOLS]
+        self.assertEqual(self.run_case(s.capacity.SHANGHAI, offers=[full], assignments=[(51, 240)], winner=51),
+                         [("dispatch", 51, s.capacity.SHANGHAI), ("refresh",)])
+
+    def test_complete_shortage_routes_only_the_overflow_group(self):
+        one = [(p, int(p == self.primary)) for p in s.capacity.POOLS]
+        zero = [(p, 0) for p in s.capacity.POOLS]
+        same_pool = [(p, {"slots": 2, "pending": 1, "provisioning": True} if p == self.primary else 0)
+                     for p in s.capacity.POOLS]
+        shanghai = s.capacity.SHANGHAI
+        for group, offers, peer, target in (
+                (0, one, (), self.primary), (1, one, ("pending",), shanghai),
+                (1, same_pool, ("pending",), shanghai),
+                (1, one, ("success",), self.primary), (1, one, (None,), self.primary),
+                (0, zero, ("pending",), None), (0, zero, (None,), None), (0, zero, ("success",), shanghai)):
+            with self.subTest(group=group, peer=peer, target=target):
+                events = self.run_case(s.capacity.LABEL, offers=[offers], group=group, sibling_steps=peer,
+                                       assignments={52: 0} if target else {51: 360}, winner=52 if target else 51)
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"],
+                                 [s.capacity.LABEL, target] if target else [s.capacity.LABEL])
+                self.assertEqual(events.count(("sibling",)), len(peer))
+        events = self.run_case(shanghai, offers=[one, zero], sibling_steps=["success"], assignments={53: 0}, winner=53)
+        self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], [shanghai, self.primary, shanghai])
+        events = self.run_case(shanghai, offers=[one], sibling_steps=["success"], placement_time="0",
+                               assignments={51: 0}, winner=51)
+        self.assertEqual(events, [("refresh",), ("sibling",), ("dispatch", 51, self.primary)])
+        # Leaving our own overbooked startup does not free a second CS runner for the sibling.
+        outgoing = [(p, {"provisioning": True, "pending": 1} if p == self.alternate else offer) for p, offer in one]
+        events = self.run_case(self.alternate, offers=[outgoing, outgoing], sibling_steps=["pending"], assignments={52: 0})
+        self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], [self.alternate, shanghai])
+        # An unrelated startup can also be present when both groups lose a pool they shared.
+        unrelated = [(p, {"provisioning": True} if p == self.alternate else offer) for p, offer in one]
+        blocked = "cs-jed-nc-n1-pr-v1"
+        previously_viable = [(p, 2 if p == blocked else 0) for p in s.capacity.POOLS]
+        for offers in ([unrelated], [previously_viable, unrelated]):
+            for group, expected in enumerate((self.primary, shanghai)):
+                events = self.run_case(blocked, offers=offers, group=group, sibling_steps=["pending"], assignments={52: 0})
+                self.assertEqual([e[-1] for e in events if e[0] == "dispatch"], [blocked, expected])
+
+    def test_sibling_cooldown_refreshes_capacity_before_withdrawal(self):
+        one = [(p, int(p == self.primary)) for p in s.capacity.POOLS]
+        throttle = urllib.error.HTTPError("/jobs", 429, "injected", {"Retry-After": "90"}, None)
+        events = self.run_case(s.capacity.LABEL, offers=[one, [(self.alternate, 2)]], sibling_steps=[throttle, "pending"],
+                               assignments={52: 0})
+        self.assertEqual(events[:6], [("dispatch", 51, s.capacity.LABEL), ("refresh",), ("sibling",),
+                                     ("sibling",), ("refresh",), ("cancel", 51)])
+        self.assertEqual(events[-1], ("dispatch", 52, self.alternate))
+
+    def test_indexing_lag_never_withdraws_a_possible_assignment(self):
+        for partial in ({"runner_name": self.primary + "-abc-runner-def", "runner_id": 51},
+                        {"runner_id": 51}, {"runner_name": self.primary + "-abc-runner-def"}, None):
+            with self.subTest(partial=partial):
+                self.assertEqual(self.run_case(self.primary, offers=[[(self.alternate, 1)]], assignments=[(51, 192)],
+                                              job_state=lambda child, t: partial if 179 <= t < 192 else {}, winner=51),
+                                 [("dispatch", 51, self.primary)])
+
+    def test_assignment_during_github_cooldown_uses_the_existing_reservation(self):
+        for start in (0, s.POOL_WAIT_SECONDS - 15):
+            for cooldown in (119, 120, 300):
+                with self.subTest(start=start, cooldown=cooldown):
+                    self.assertEqual(self.run_case(self.primary, retry_after=(start, cooldown),
+                                                  assignments=[(51, start + 5)], winner=51),
+                                     [("dispatch", 51, self.primary), ("429", 51)])
+
+    def test_unassigned_worker_can_move_after_a_late_first_observation(self):
+        # Less than one checkpoint remains when GitHub lets us observe the accepted dispatch.
+        cooldown = s.SELECTOR_RESERVATION_SECONDS - 90
+        self.assertEqual(self.run_case(self.primary, retry_after=(0, cooldown),
+                                      offers=[[(self.alternate, {"idle": 1})]], assignments=[(52, 0)]), [
+            ("dispatch", 51, self.primary), ("429", 51), ("refresh",), ("cancel", 51),
+            ("terminal", 51), ("dispatch", 52, self.alternate),
+        ])
+
+    def test_replacement_dispatch_retries_only_confirmed_throttles(self):
+        first = [("dispatch", 51, self.primary), ("refresh",), ("cancel", 51),
+                 ("terminal", 51), ("dispatch error", 52)]
+        third = "cs-jed-nc-n1-pr-v1"
+        full = [(label, 0) for label in s.capacity.POOLS]
+        for code, delay, latest, target in (
+                (429, 2, [(third, 2)], third), (429, 60, [(self.alternate, 2)], self.alternate),
+                (403, 60, full, s.capacity.SHANGHAI), (403, 0, [], None),
+                (503, 60, [], None), (None, 0, [], None)):
+            headers = {"Retry-After": str(delay)} if delay else {}
+            failure = (urllib.error.HTTPError("/dispatches", code, "injected", headers, None)
+                       if code else OSError("lost reply"))
+            expected_error = None if target else (OSError, "injected|lost reply")
+            with self.subTest(code=code, delay=delay, target=target):
+                self.assertEqual(self.run_case(self.primary, offers=[[(self.alternate, 1)], latest],
+                                               assignments=[(52, 0)], dispatch_error=failure, error=expected_error),
+                                 first + ([("refresh",), ("dispatch", 52, target)] if target else []))
+
+        with patch.object(s, "SELECTOR_RESERVATION_SECONDS", s.POOL_WAIT_SECONDS + 45):
+            failure = urllib.error.HTTPError("/dispatches", 429, "throttled", {"Retry-After": "60"}, None)
+            self.assertEqual(self.run_case(self.primary, offers=[[(self.alternate, 1)]], dispatch_error=failure,
+                                          error=(s.WorkerReadThrottled, "dispatch cooldown"), cleanup=True),
+                             first + [("terminal", 51)])
+
+    def test_cancellation_retry_uses_the_current_assignment_and_capacity_after_a_definite_rejection(self):
+        first = [("dispatch", 51, self.primary), ("refresh",), ("rejected", 51)]
+        moved = [("cancel", 51), ("terminal", 51)]
+        alternate = [(self.alternate, 1)]
+        third = "cs-jed-nc-n1-pr-v1"
+        for failure, next_offers, assignments, scan_delay, target, refresh in (
+                ((429, 60), [], {51: 192}, 0, None, False),
+                ((429, 60), [], {51: 245}, 0, None, True),
+                ((429, 2), [], {51: 192}, 0, None, True),
+                ((429, 60), alternate, {51: 255}, 10, None, True),
+                ((429, 60), alternate, {52: 0}, 0, self.alternate, True),
+                ((429, 60), [(third, 1)], {52: 0}, 0, third, True),
+                ((500, 0), [], {51: 181, 52: 0}, 0, self.alternate, False)):
+            with self.subTest(failure=failure, assignments=assignments, target=target):
+                expected = first + ([("refresh",)] if refresh else [])
+                if target:
+                    expected += moved + [("dispatch", 52, target)]
+                self.assertEqual(self.run_case(self.primary, offers=[alternate, next_offers], group=0,
+                                               cancel_errors=[failure], snapshot_delay=scan_delay,
+                                               assignments=assignments, winner=52 if target else 51), expected)
+
+    def test_repeatedly_rejected_handoff_keeps_the_live_worker(self):
+        # Only five seconds remain when GitHub allows the final assignment read.
+        with patch.object(s, "SELECTOR_RESERVATION_SECONDS", 365):
+            events = self.run_case(self.primary, group=0, offers=[[(self.alternate, 1)]] * 3,
+                                   cancel_errors=[(429, 60)] * 3, assignments={51: 350}, winner=51)
+        self.assertEqual(events, [("dispatch", 51, self.primary)] + [("refresh",), ("rejected", 51)] * 3)
+
+    def test_cleanup_honors_a_cancellation_cooldown_that_outlasts_selection(self):
+        with patch.object(s, "SELECTOR_RESERVATION_SECONDS", s.POOL_WAIT_SECONDS + 45):
+            self.assertEqual(self.run_case(self.primary, offers=[[(self.alternate, 1)]], cancel_errors=[(429, 60)],
+                                          error=(urllib.error.HTTPError, "429"), cleanup=True),
+                             [("dispatch", 51, self.primary), ("refresh",), ("rejected", 51), ("cancel", 51)])
+            with self.assertRaisesRegex(s.WorkerReadThrottled, "cooldown exceeds the cleanup budget"):
+                self.run_case(self.primary, offers=[[(self.alternate, 1)]], cancel_errors=[(429, 160)],
+                              error=(urllib.error.HTTPError, "429"), cleanup=True)
 
 
 class Progress(unittest.TestCase):
@@ -2055,7 +1937,8 @@ class Progress(unittest.TestCase):
         for code, headers, deadline, success, expected_sleep in (
             (429, {"Retry-After": "60"}, 85, True, [60]),
             (429, {"Retry-After": "120"}, 130, True, [120]),
-            (429, {"Retry-After": "1800"}, s.SELECTOR_RESERVATION_SECONDS, False, []),
+            (429, {"Retry-After": "1800"}, 1800, False, []),
+            (429, {"Retry-After": "1800"}, s.SELECTOR_RESERVATION_SECONDS, True, [1800]),
             (429, {"Retry-After": "60"}, 50, False, []),
             (403, {}, 85, False, []),
             (503, {}, 24, False, [5, 10]),
@@ -2087,16 +1970,17 @@ class Progress(unittest.TestCase):
         sleep.assert_not_called()
 
     def test_live_worker_link_and_known_phases(self):
-        for pool, runner, step, site in (
-                ("cs", "cs-jed-nc-n1-pr-v1-abc-runner-def", "Run coverage unit tests", "JED"),
-                ("idc", "amd64-mo-shanghai-ut-safe-abc-runner-def",
-                 "Run the reviewed Coverage UT group, cold build allowed", "Shanghai IDC")):
+        worker = (Path(__file__).resolve().parents[1] / ".github/workflows/coverage-worker.yaml").read_text()
+        step = worker.split("- id: coverage_ut\n", 1)[1].split("name: ", 1)[1].splitlines()[0]
+        for pool, runner, site in (
+                ("cs", "cs-jed-nc-n1-pr-v1-abc-runner-def", "JED"),
+                ("idc", "amd64-mo-shanghai-ut-safe-abc-runner-def", "Shanghai IDC")):
             for status, phase in (("pending", "runner assigned; preparing Coverage UT"),
                                   ("in_progress", "Coverage UT running (setup and tests)"),
                                   ("completed", "UT step finished; collecting results")):
                 target = dict(id=312, runner_id=7, runner_name=runner, status="in_progress",
                               steps=[dict(name=step, status=status)])
-                with self.subTest(pool=pool, status=status), patch.object(s, "observe", return_value=(target, 1)) as read:
+                with self.subTest(pool=pool, status=status), patch.object(s, "observe", return_value=target) as read:
                     self.assertEqual(s.worker_progress(123, 1, pool),
                                      (f"{site}: {phase}", f"https://github.com/{s.REPO}/actions/runs/123/job/312"))
                     read.assert_called_once_with(123, {"group": 1}, pool, cache=None)
@@ -2118,17 +2002,21 @@ class Progress(unittest.TestCase):
                 self.assertNotIn("do not print API details", str(out.call_args_list))
 
     def test_job_details_are_rate_limited_but_child_result_is_polled_each_time(self):
-        interval = s.PROGRESS_INTERVAL
-        times = [0, interval-1, interval, interval+1]
+        now = 0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
         finish = dict(id=123, status="completed", run_attempt=1, conclusion="success")
-        with patch.dict(os.environ, dict(CHILD="123", GROUP="1", POOL="cs")), \
+        with patch.dict(os.environ, dict(CHILD="123", GROUP="1", POOL="cs")), patch.object(s, "PROGRESS_INTERVAL", 60), \
              patch.object(s, "worker_attempt", side_effect=[
-                 dict(id=123, run_attempt=1, status="in_progress")] * len(times) + [finish]) as runs, \
-             patch.object(s.time, "monotonic", side_effect=times), patch.object(s.time, "sleep"), \
+                 dict(id=123, run_attempt=1, status="in_progress")] * 4 + [finish]) as runs, \
+             patch.object(s.time, "monotonic", side_effect=lambda: now), patch.object(s.time, "sleep", side_effect=advance), \
              patch.object(s, "worker_progress", return_value=("running", s.run_url(123))) as details, \
              patch("builtins.print"):
             s.wait()
-        self.assertEqual(runs.call_count, len(times)+1)
+        self.assertEqual(runs.call_count, 5)
         self.assertEqual(details.call_count, 2)
 
 
@@ -2144,14 +2032,14 @@ class ShortWorkerTitle(unittest.TestCase):
                            name=s.title(self.ticket, "cs")+s.IDENTITY_SUFFIX)
         # These tests isolate identity reconciliation; the selector test above
         # exercises the real first attempt-jobs read and passes its snapshot onward.
-        self.first_observation = (None, 0)
+        self.first_observation = {"status": "queued"}
         observation = patch.object(s, 'observe', return_value=self.first_observation)
         self.addCleanup(observation.stop)
         observation.start()
         self.remember = Mock()
 
     def dispatch(self, deadline=float("inf")):
-        return s.dispatch(self.ticket, "cs", "b"*40, deadline, remember=self.remember)
+        return s.dispatch(self.ticket, lambda _: (s.capacity.LABEL, deadline), "b"*40, deadline, remember=self.remember)
 
     def test_exact_identity_still_required(self):
         self.assertEqual(s.short_title(self.ticket), "GROUP0")
@@ -2182,14 +2070,14 @@ class ShortWorkerTitle(unittest.TestCase):
             return {"total_count": 1, "jobs": [wrong_marker if "/52/" in path else self.marker]}
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({}, 0)) as post, \
              patch.object(s, "one", side_effect=read), patch.object(s, "run", return_value=self.meta):
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, "cs", self.first_observation, ANY))
             post.assert_called_once()
 
     def test_dispatch_requests_run_id_and_checks_the_returned_worker(self):
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({"workflow_run_id": 51}, 0)) as post, \
              patch.object(s, "one", return_value={"total_count": 1, "jobs": [self.marker]}) as lookup, \
              patch.object(s, "run", return_value=self.meta):
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, "cs", self.first_observation, ANY))
             post.assert_called_once()
             self.assertIs(post.call_args.args[1]["return_run_details"], True)
             lookup.assert_called_once_with("/actions/runs/51/attempts/1/jobs?per_page=100")
@@ -2211,7 +2099,17 @@ class ShortWorkerTitle(unittest.TestCase):
                 self.dispatch(deadline=10)
         post.assert_called_once()
         lookup.assert_not_called()
-        self.remember.assert_called_once_with(51)
+        self.remember.assert_called_once_with(51, "cs")
+
+    def test_dispatch_rechecks_a_parent_that_stopped_during_cooldown(self):
+        throttle = urllib.error.HTTPError("/dispatches", 429, "rate limited", {"Retry-After": "60"}, None)
+        with patch.object(s, "parent_meta", side_effect=[None, ValueError("parent ended")]), \
+             patch.object(s, "api", side_effect=throttle) as post, patch.object(s.time, "sleep") as sleep:
+            with self.assertRaisesRegex(ValueError, "parent ended"):
+                self.dispatch()
+        sleep.assert_called_once_with(60)
+        post.assert_called_once()
+        self.remember.assert_not_called()
 
     def test_dispatch_waits_through_run_404_and_unready_titles_on_the_same_id(self):
         ready = dict(self.meta, display_title=s.title(self.ticket, "cs"))
@@ -2221,7 +2119,7 @@ class ShortWorkerTitle(unittest.TestCase):
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({"workflow_run_id": 51}, 0)) as post, \
              patch.object(s, "one", side_effect=[lookup_error, untitled, pending, ready]) as get, \
              patch.object(s.time, "sleep") as sleep, patch("builtins.print") as log:
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, "cs", self.first_observation, ANY))
         self.assertEqual([call.args[0] for call in get.call_args_list], ["/actions/runs/51"] * 4)
         post.assert_called_once()
         self.assertEqual(sleep.call_count, 3)
@@ -2235,7 +2133,7 @@ class ShortWorkerTitle(unittest.TestCase):
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({"workflow_run_id": 51}, 0)) as post, \
              patch.object(s, "run", return_value=self.meta) as run, patch.object(s, "one", side_effect=[*errors, ready]) as get, \
              patch.object(s.time, "sleep") as sleep:
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, "cs", self.first_observation, ANY))
         self.assertEqual([call.args[0] for call in get.call_args_list], [path] * 3)
         self.assertEqual([call.args[0] for call in run.call_args_list], [51] * 3)
         post.assert_called_once()
@@ -2252,7 +2150,7 @@ class ShortWorkerTitle(unittest.TestCase):
 
             with self.subTest(problem=problem), tempfile.TemporaryDirectory() as root:
                 env = dict(GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1", GROUP="0", HEAD="a"*40,
-                           SOURCE="contributor/matrixone", PR="33174", COVERAGE_CS_SITE_RETRY="false",
+                           SOURCE="contributor/matrixone", PR="33174", COVERAGE_INITIAL_LABEL=s.capacity.LABEL,
                            RUNNER_TEMP=root, GITHUB_OUTPUT=str(Path(root, "outputs")))
                 with patch.dict(os.environ, env), patch.object(s, "parent_meta"), patch.object(s, "observe") as observe, \
                      patch.object(s, "api", return_value=({"workflow_run_id": 51}, 0)) as post, \
@@ -2297,13 +2195,25 @@ class ShortWorkerTitle(unittest.TestCase):
                 post.assert_called_once()
                 sleep.assert_not_called()
 
+    def test_dispatch_204_honors_discovery_cooldown_before_identifying_the_run(self):
+        ready = dict(self.meta, display_title=s.title(self.ticket, "cs"))
+        throttle = urllib.error.HTTPError("/runs", 429, "limited", {"Retry-After": "300"}, None)
+        with patch.object(s, "parent_meta") as parent, patch.object(s, "api", return_value=({}, 0)) as post, \
+             patch.object(s, "one", side_effect=[throttle, {"workflow_runs": [ready]}]), \
+             patch.object(s, "run", return_value=ready), patch.object(s.time, "sleep") as sleep:
+            self.assertEqual(self.dispatch(), (51, "cs", self.first_observation, ANY))
+        post.assert_called_once()
+        self.remember.assert_called_once_with(51, "cs")
+        self.assertEqual(parent.call_count, 2)
+        sleep.assert_called_once_with(300)
+
     def test_dispatch_204_sticks_with_previously_verified_id_after_404(self):
         ready = dict(self.meta, display_title=s.title(self.ticket, "cs"))
         missing = urllib.error.HTTPError("/actions/runs/51", 404, "not found", None, None)
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({}, 0)) as post, \
              patch.object(s, "one", return_value={"workflow_runs": [ready]}) as find, \
              patch.object(s, "run", side_effect=[missing, ready]) as run, patch.object(s.time, "sleep") as sleep:
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, "cs", self.first_observation, ANY))
         post.assert_called_once()
         find.assert_called_once()
         self.assertEqual([call.args[0] for call in run.call_args_list], [51, 51])
@@ -2314,7 +2224,7 @@ class ShortWorkerTitle(unittest.TestCase):
         with patch.object(s, "parent_meta"), patch.object(s, "api", return_value=({"workflow_run_id": 51}, 0)) as post, \
              patch.object(s, "one", side_effect=[{"total_count": 1, "jobs": [m]} for m in (queued, self.marker)]), \
              patch.object(s, "run", return_value=self.meta), patch.object(s.time, "sleep") as sleep:
-            self.assertEqual(self.dispatch(), (51, self.first_observation))
+            self.assertEqual(self.dispatch(), (51, "cs", self.first_observation, ANY))
             post.assert_called_once()
             sleep.assert_called_once_with(5)
         for changes in (dict(run_id=90), dict(run_attempt=2), dict(conclusion="success")):
@@ -2354,7 +2264,7 @@ class ShortWorkerTitle(unittest.TestCase):
                         self.dispatch()
                     metadata.assert_not_called()
                 else:
-                    self.assertEqual(self.dispatch(), (51, self.first_observation))
+                    self.assertEqual(self.dispatch(), (51, "cs", self.first_observation, ANY))
                     metadata.assert_called_once_with(51)
                 post.assert_called_once()
                 sleep.assert_not_called()

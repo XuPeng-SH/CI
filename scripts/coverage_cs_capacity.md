@@ -1,52 +1,106 @@
-# Capacity-aware first placement for CS Coverage UT
+# Coverage runner placement
 
-The `enable_cs_first_pool` input is default-off. Once enabled in the protected
-MatrixOne entrypoint, the initial run of every PR authorized for CS Coverage
-against `main` or the existing opted-in `4.2-dev` path can use it, including
-Draft PRs and PRs without `kind/test-ci`. It does not change the live PR identity,
-membership, source or fixture checks. Synchronize the standby caller, both
-worker pins and cross-repository contract to the same reviewed CI revision
-before enabling the caller's `CS_COVERAGE_FIRST_POOL_ENABLED` setting. Missing
-or disabled settings leave the existing routing in place.
+The protected PR workflow authorizes the exact head before choosing a
+runner. Its existing hosted eligibility job reads ARC state for both
+groups under one 15-second budget. When it sees two spare online runners,
+both groups request the shared CS label. At the first dispatch, the selector
+refreshes any preflight decision older than three minutes. This includes time
+spent reading the worker revision and checking the parent.
+Each group has its own reservation, so it can move independently if another
+run takes the observed capacity. This costs one hosted selector and one initial
+child dispatch per group. A failed-job rerun rechecks the live PR and confirms the group's
+previously granted workers have finished. It takes a fresh capacity snapshot
+before dispatching its first reservation.
 
-Only the GitHub-hosted trusted preflight, after PR authorization, reads the
-optional `CS_COVERAGE_CAPACITY_READ` secret.
-It is a JSON object keyed by site (`mty`, `jed`, `mnl2`, `ruh`); an entry
-has `server` (an HTTPS Kubernetes API origin), `token` (a dedicated, preferably
-short-lived read-only bearer credential) and optionally `ca_pem` (its trusted
-CA certificate). Use a platform-approved network path and restricted identity.
-Do not copy a personal kubeconfig or grant a CI credential access to Secrets
-or to any write API. The read-only identity needs list access to nodes, pods,
-storage classes, and DirectPV drives, plus list access to
-`autoscalingrunnersets` and `ephemeralrunnersets` in the `cicd` namespace. The
-preflight filters pod reads to candidate nodes. Standard Kubernetes RBAC grants
-cluster-wide pod list access for that query, so approve this scope before
-connecting a site.
+For fewer than two spare runners, preflight checks CPU, memory, the node's
+allocatable Pod count and space for a complete DirectPV work volume. Pending ARC replicas consume slots.
+The two ARC set lists can be read concurrently. The online read gets a
+250-millisecond head start over the cold scan. Node and Pod reads overlap
+the single storage inventory for each site. Once two sites have
+cold offers, other sites can still report idle runners during the first
+six seconds of the snapshot. The collector keeps
+completed node offers when another node times out. When a successful node list
+shows a pool's host has been removed, that host has no cold slots. ARC must
+also confirm its remaining registered runners before the pool can count as
+exhausted. An incomplete inventory
+can route work to verified CS pools. Unmatched groups use the shared CS label.
+When complete inventory shows one CS slot for two waiting groups, group 0
+takes CS and group 1 can use Shanghai. The last waiting group prefers any
+verified CS slot and can use Shanghai when all CS pools are exhausted.
+Only when these two outcomes differ does the selector read its sibling's
+grant step in the same parent attempt. Missing peer metadata favors CS.
 
-No credential or Kubernetes resource body is passed to selectors or workers.
-Only a timestamp and numerical capacity counts for allowlisted pools are
-passed. Missing credentials, inaccessible data, stale data and insufficient
-resources fall back to the shared queue. Each initial parent run shares one
-15-second collection budget for both groups. A slow or unavailable site is
-omitted while other completed reads remain usable. Equally suitable pools are
-spread by parent run ID. ARC 0.14 and 0.15 expose desired replicas on the
-owned `EphemeralRunnerSet`. Pods already bound to the candidate node count
-toward that target and already consume the node's resources. The remaining
-desired replicas reduce the offer. Validate read access, S3 fixture health and
-real allocations at the configured sites before enabling the repository setting.
+While a job waits for a runner, its selector checks capacity after three
+minutes for an exact pool or five minutes for the shared label. Initial placement
+and recovery divide eligible slots between the two groups, preferring
+separate sites at the same readiness. The plan includes each group's current
+pool during its first five minutes. Groups already queued at their selected
+sites keep their reservations. After that window a group with no startup
+progress can take a different CS offer even while its sibling is waiting.
+If an exact reservation stalls after keeping its place, the selector can try
+the remaining CS slot while the pool last selected for the other group shows
+startup progress. Startup at an unrelated pool leaves the overflow rule intact.
+With one idle runner and one cold slot, two waiting groups can use both and a
+group running alone takes the idle runner.
 
-Cordoned and terminating DirectPV drives contribute no work slots, even when
-their status is `Ready`.
+An exact reservation gets up to five minutes from dispatch if its unbound
+demand fits or a healthy bound runner is registering. Cordoning a healthy
+node or adding a `NoSchedule` taint leaves its bound runner time to register.
+An unhealthy node or an untolerated `NoExecute` taint ends that protection.
+Further requests for the remaining disk cannot revoke that bound runner's
+startup window. After moving from an exact CS pool, a replacement with
+startup demand that still fits gets up to 30 minutes from its own dispatch
+before another verified cold pool can take over.
+A pod in container or init-container backoff still occupies CPU, memory
+and a runner slot. It cannot justify waiting for registration. A ready
+alternative can take over at any check. When the current pool is full or
+its runner is in backoff, a previously tried cold pool with fresh capacity
+can take over. A renewed CS shortage also allows a return to Shanghai.
+Capacity is rechecked every five minutes while the group can still move.
+After 30 minutes on one reservation, GitHub assignment polls slow to once
+a minute, with a final read just before expiry. When a worker ends before
+admission, other CS pools get first choice. Fresh capacity on the released
+pool can serve any remaining group. Each group can try up to four placements,
+including its first. After the fourth, it waits for assignment without further
+capacity reads. A live reservation with no verified alternative keeps its
+queue position for the remainder of the 84-minute selection budget. Selection
+and waiting for the UT result share the hosted job's six-hour limit.
 
-An exact probe uses an approved CS scale set and a worker dispatched by GitHub
-Actions. The worker still needs the exact parent grant before checking out PR
-code. The selector starts the 30-second probe budget when it initiates the
-reservation, including time in `pending`, `requested` or `waiting`. It then
-checks the exact worker's assignment and run state. When GitHub starts
-reporting an assignment, up to ten more seconds are available for runner
-metadata to settle. A verified assignment wins. Otherwise the selector confirms
-that worker is terminal before dispatching one shared CS reservation. Run
-identity verification remains a prerequisite for withdrawal, and the handoff
-window bounds cancellation. An attempt without a usable pool hint follows the
-existing queue policy. The one-hour Shanghai timer starts at the first observed
-CS queue wait.
+The selector checks assignment immediately before withdrawal. If GitHub rejects
+cancellation with a rate limit or a metadata read outlasts the 15-second offer,
+the selector rechecks capacity before giving up the queue position. Repeated
+definite rejections leave the reservation live. A handoff waits up to five
+minutes for GitHub to confirm termination. If the offer expires, the selector
+considers all eligible pools again, including the pool it just released.
+When GitHub confirms it rejected a dispatch, the selector waits through the
+cooldown and selects from current capacity. It checks the parent immediately
+before submission and refreshes the placement if that check outlasted the
+offer. If both offers expire during parent checks, it enters the shared CS
+queue. A rejected dispatch keeps the same group, revision and grant key. Only
+accepted placements count toward the four-placement limit.
+Queue checkpoints count from dispatch acknowledgement, including time spent
+waiting for GitHub to allow the first metadata read. An ambiguous dispatch
+response stops selection. Cleanup observes
+any outstanding cooldown. Exactly one grant authorizes a worker to check out
+PR code. The parent collects that worker's profile and merges both groups.
+
+## Capacity credentials and diagnostics
+
+Set each `CS_COVERAGE_CAPACITY_KUBECONFIG_<SITE>` in the `ci` environment
+to the approved read-only kubeconfig for JED, MTY, MNL2 or RUH. The
+active context requires HTTPS and a static token or an inline client
+certificate and key. Kubectl parses the config offline. Auth plugins,
+file references, proxies and disabled TLS checks are rejected.
+`CS_COVERAGE_CAPACITY_READ` also supports JSON entries with `server`,
+`token` and an optional `ca_pem` for sites without a kubeconfig.
+
+The credential needs list access to nodes, pods, storage classes,
+DirectPV drives and ARC autoscaling runner sets, ephemeral runner sets
+and ephemeral runners in `cicd`. Use the exact read-only identity to
+verify these grants and confirm that Secret access and mutating verbs
+are denied. The placement output carries group labels and a snapshot timestamp.
+The credentials are only used by hosted preflight and recovery steps.
+
+Run `python3 -m scripts.coverage_cs_capacity` to inspect the same
+capacity data. It writes aggregate JSON to stdout and reports
+unavailable sites on stderr.

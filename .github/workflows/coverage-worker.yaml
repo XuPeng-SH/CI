@@ -1,11 +1,12 @@
-name: Coverage worker cs
+name: UT Coverage worker
 on:
   workflow_call:
     inputs:
       group: {type: number, required: true}
       source: {type: string, required: true}
       head: {type: string, required: true}
-      ticket: {type: string, default: ''}
+      runner_label: {type: string, default: 'cs-node-cache-7c14g'}
+      ticket: {type: string, required: true}
     secrets:
       TOKEN_ACTION: {required: false}
       CS_COVERAGE_CACHE_READ_TOKEN: {required: false}
@@ -13,68 +14,95 @@ on:
       CS_S3_MNL2_CONFIG: {required: false}
       CS_S3_JED_CONFIG: {required: false}
       CS_S3_RUH_CONFIG: {required: false}
-# Direct caller supplies contents:read; the dispatch wrapper supplies actions:read
-# as well for lookup of the parent grant. Neither caller grants write access.
+      S3ENDPOINT: {required: false}
+      S3REGION: {required: false}
+      S3BUCKET: {required: false}
+      S3APIKEY: {required: false}
+      S3APISECRET: {required: false}
 jobs:
   worker:
-    name: Coverage reservation CS group ${{ inputs.group }}
+    name: Coverage reservation ${{ inputs.runner_label == 'amd64-mo-shanghai-ut-safe' && 'IDC' || 'CS' }} group ${{ inputs.group }}
     if: >-
       github.repository == 'matrixorigin/matrixone' && (inputs.group == 0 || inputs.group == 1) &&
-      ((github.event_name == 'workflow_dispatch' && github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/coverage-standby-worker.yaml@refs/heads/main' && inputs.ticket != '') || (github.event_name == 'pull_request_target' && github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main' && inputs.ticket == '')) &&
-      (!fromJSON(inputs.ticket || '{}').site || contains(fromJSON('["mty","jed","mnl2","ruh"]'), fromJSON(inputs.ticket || '{}').site)) &&
-      (!fromJSON(inputs.ticket || '{}').scale_set ||
-      (github.actor == 'github-actions[bot]' && fromJSON(inputs.ticket || '{}').pr > 0 && fromJSON(inputs.ticket || '{}').pr < 10000000 &&
-      fromJSON(inputs.ticket || '{}').attempt == 1 && !fromJSON(inputs.ticket || '{}').site &&
-      contains(fromJSON('["cs-mty-nc-n0-pr-v1","cs-mty-nc-n1-pr-v1","cs-jed-nc-n0-pr-v1","cs-jed-nc-n1-pr-v1","cs-jed-nc-n2-pr-v1","cs-mnl2-nc-n0-pr-v1","cs-mnl2-nc-n1-pr-v1","cs-mnl2-nc-n2-pr-v1","cs-ruh-nc-n0-pr-v1","cs-ruh-nc-n1-pr-v1","cs-ruh-nc-n2-pr-v1"]'), fromJSON(inputs.ticket || '{}').scale_set)))
+      github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]' &&
+      github.run_attempt == 1 && inputs.ticket != '' &&
+      github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/coverage-standby-worker.yaml@refs/heads/main'
     runs-on: >-
-      ${{ fromJSON(inputs.ticket || '{}').scale_set || fromJSON(fromJSON(inputs.ticket || '{}').site &&
-      format('["cs-node-cache-7c14g","cs-{0}-node-cache-all"]', fromJSON(inputs.ticket || '{}').site) ||
-      '["cs-node-cache-7c14g"]') }}
+      ${{ fromJSON(inputs.ticket).site &&
+      fromJSON(format('["cs-node-cache-7c14g","cs-{0}-node-cache-all"]', fromJSON(inputs.ticket).site)) || inputs.runner_label }}
     environment: ci
     timeout-minutes: 320
     steps:
-    - name: Load trusted admission and failure reporting helpers
+    - name: Load trusted Coverage helpers
       uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
       with:
         repository: matrixorigin/CI
         ref: ${{ job.workflow_sha }}
-        path: .standby
+        path: .coverage-worker
         sparse-checkout: |
+          scripts/coverage_cs_capacity.py
           scripts/coverage_standby.py
+          scripts/idc_coverage_s3.sh
           scripts/summarize_ut_report.py
           scripts/coverage_cs_build_tools.sh
         sparse-checkout-cone-mode: false
         persist-credentials: false
-    - name: Wait for an exclusive grant for this exact run before PR checkout
-      id: admission
-      if: inputs.ticket != ''
-      timeout-minutes: 20
-      env:
-        ACTIONS_TOKEN: ${{ github.token }}
-        TICKET: ${{ inputs.ticket }}
-        SOURCE: ${{ inputs.source }}
-        HEAD: ${{ inputs.head }}
-        GROUP: ${{ inputs.group }}
-        POOL: cs
-      run: python3 -I .standby/scripts/coverage_standby.py admit
-    - name: Preserve the trusted failure summary helper
-      run: install -m 0444 .standby/scripts/summarize_ut_report.py "$RUNNER_TEMP/coverage-summarize-ut-report.py"
     - id: reader
-      name: Verify assigned reader before checkout
+      name: Verify assigned runner before checkout
       shell: bash
       env:
         ACTUAL_RUNNER: ${{ runner.name }}
+        REQUESTED_POOL: ${{ inputs.runner_label }}
       run: |
         set -euo pipefail
-        [[ "$ACTUAL_RUNNER" =~ ^cs-(mty|jed|ruh|mnl2)-nc-n([012])-pr-v1-[a-z0-9]+-runner-[a-z0-9]+$ ]]
-        site=${BASH_REMATCH[1]} node=${BASH_REMATCH[2]}
-        [[ "$site:$node" != mty:2 && "$site" == "${CS_CACHE_ENV:-}" ]]
-        [[ "mo-standard-$node" == "${CS_CACHE_NODE:-}" && "$CS_CACHE_NODE" == "${CS_CACHE_EXPECTED_NODE:-}" ]]
+        if [[ "$ACTUAL_RUNNER" =~ ^amd64-mo-shanghai-ut-safe-[a-z0-9]+-runner-[a-z0-9]+$ ]]; then
+          [[ "$REQUESTED_POOL" == amd64-mo-shanghai-ut-safe ]] || exit 1
+          [[ "$(uname -m)" == x86_64 && "$(id -u)" != 0 ]] || exit 1
+          for path in /var/run/secrets/kubernetes.io/serviceaccount/token /var/run/docker.sock /run/containerd/containerd.sock; do
+            if [[ -e "$path" || -L "$path" ]]; then
+              echo "::error::Coverage runner exposes $path"
+              exit 1
+            fi
+          done
+          if command -v sudo >/dev/null && sudo -n -l >/dev/null 2>&1; then
+            echo "::error::Shanghai Coverage runner allows noninteractive sudo"
+            exit 1
+          fi
+          [[ "$(df -Pk "$GITHUB_WORKSPACE" | awk 'END{print $4}')" -ge 62914560 ]] || exit 1
+          site=shanghai
+        else
+          [[ "$ACTUAL_RUNNER" =~ ^cs-(mty|jed|ruh|mnl2)-nc-n([012])-pr-v1-[a-z0-9]+-runner-[a-z0-9]+$ ]] || exit 1
+          site=${BASH_REMATCH[1]} node=${BASH_REMATCH[2]}
+          [[ "$REQUESTED_POOL" == cs-node-cache-7c14g || "$REQUESTED_POOL" == "cs-$site-nc-n$node-pr-v1" ]] || exit 1
+          [[ "$site:$node" != mty:2 && "$site" == "${CS_CACHE_ENV:-}" ]] || exit 1
+          [[ "mo-standard-$node" == "${CS_CACHE_NODE:-}" && "$CS_CACHE_NODE" == "${CS_CACHE_EXPECTED_NODE:-}" ]] || exit 1
+        fi
         echo "site=$site" >> "$GITHUB_OUTPUT"
+    - name: Wait for the exact group's admission before checking out PR code
+      timeout-minutes: 20
+      working-directory: .coverage-worker
+      env:
+        ACTIONS_TOKEN: ${{ github.token }}
+        TICKET: ${{ inputs.ticket }}
+        GROUP: ${{ inputs.group }}
+        HEAD: ${{ inputs.head }}
+        SOURCE: ${{ inputs.source }}
+        POOL: ${{ steps.reader.outputs.site == 'shanghai' && 'idc' || 'cs' }}
+      run: python3 -m scripts.coverage_standby admit
+    - name: Preserve trusted Coverage helpers outside the PR workspace
+      run: |
+        set -euo pipefail
+        install -m 0444 .coverage-worker/scripts/summarize_ut_report.py "$RUNNER_TEMP/coverage-summarize-ut-report.py"
+        if [[ "$COVERAGE_SITE" == shanghai ]]; then
+          install -m 0444 .coverage-worker/scripts/idc_coverage_s3.sh "$RUNNER_TEMP/idc_coverage_s3.sh"
+        fi
+      env:
+        COVERAGE_SITE: ${{ steps.reader.outputs.site }}
     - name: Install CS runner build dependencies
       id: build_tools
+      if: steps.reader.outputs.site != 'shanghai'
       timeout-minutes: 10
-      run: bash .standby/scripts/coverage_cs_build_tools.sh
+      run: bash .coverage-worker/scripts/coverage_cs_build_tools.sh
     - name: Checkout MatrixOne source
       timeout-minutes: 10
       uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -82,29 +110,45 @@ jobs:
         GIT_HTTP_LOW_SPEED_LIMIT: '1'
         GIT_HTTP_LOW_SPEED_TIME: '60'
       with:
-        token: ${{ secrets.TOKEN_ACTION }}
+        token: ${{ secrets.TOKEN_ACTION || github.token }}
         fetch-depth: '3'
         repository: ${{ inputs.source }}
         ref: ${{ inputs.head }}
         persist-credentials: false
-    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+    - name: Checkout CI coverage helper
+      id: coverage_helpers
+      timeout-minutes: 10
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      env:
+        GIT_HTTP_LOW_SPEED_LIMIT: '1'
+        GIT_HTTP_LOW_SPEED_TIME: '60'
       with:
+        token: ${{ secrets.TOKEN_ACTION || github.token }}
         repository: matrixorigin/CI
         ref: 7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589
         persist-credentials: false
-        path: .ci-toolchain
-        sparse-checkout: |-
+        sparse-checkout: |
           scripts
           config
         sparse-checkout-cone-mode: true
+        path: .ci-workflow
+    - name: Set up the Shanghai Coverage build environment
+      if: steps.reader.outputs.site == 'shanghai'
+      uses: matrixorigin/CI/actions/setup-env@5fc75d89bc2841e50ae1557d28ebd9aaec6ec3e2
+      timeout-minutes: 10
+      with:
+        setup-java: false
+        go-version-file: ${{ github.workspace }}/go.mod
     - name: Restore verified persistent tools from read-only node PVC (no network)
       id: persistent_toolchain
+      if: steps.reader.outputs.site != 'shanghai'
       timeout-minutes: 5
       run: |
         set -euo pipefail
-        python3 .ci-toolchain/scripts/node_cache_toolchain_store.py --catalog .ci-toolchain/config/node-compile-cache-catalog.json --lock .ci-toolchain/config/node-toolchain-lock.json --destination "$RUNNER_TEMP/node-toolchain-install" --report "$RUNNER_TEMP/persistent-toolchain.json"
+        python3 .ci-workflow/scripts/node_cache_toolchain_store.py --catalog .ci-workflow/config/node-compile-cache-catalog.json --lock .ci-workflow/config/node-toolchain-lock.json --destination "$RUNNER_TEMP/node-toolchain-install" --report "$RUNNER_TEMP/persistent-toolchain.json"
     - name: Check the restored Go version against go.mod
       id: go_toolchain
+      if: steps.reader.outputs.site != 'shanghai'
       run: |
         set -euo pipefail
         required=$(awk '$1 == "go" { print $2; exit }' go.mod)
@@ -114,7 +158,7 @@ jobs:
           echo 'matches=true' >> "$GITHUB_OUTPUT"
         fi
     - name: Set up the Go version declared by the source
-      if: steps.go_toolchain.outputs.matches != 'true'
+      if: steps.reader.outputs.site != 'shanghai' && steps.go_toolchain.outputs.matches != 'true'
       uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       timeout-minutes: 5
       env:
@@ -124,7 +168,7 @@ jobs:
         go-version-file: go.mod
         cache: false
     - name: Export the selected Go root for the build and cache
-      if: steps.go_toolchain.outputs.matches != 'true'
+      if: steps.reader.outputs.site != 'shanghai' && steps.go_toolchain.outputs.matches != 'true'
       run: |
         set -euo pipefail
         # setup-go adds its bin to PATH. Infer its root without the PVC Go's GOROOT.
@@ -133,24 +177,7 @@ jobs:
     - name: Prepare Python UDF contract tests
       if: ${{ hashFiles('pkg/udf/python/worker/requirements.txt') != '' }}
       timeout-minutes: 5
-      uses: matrixorigin/CI/actions/setup-python-udf@4670989748419fb169f88282cf05fb690ea91074
-    - name: Checkout CI coverage helper
-      id: coverage_helpers
-      timeout-minutes: 10
-      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-      env:
-        GIT_HTTP_LOW_SPEED_LIMIT: '1'
-        GIT_HTTP_LOW_SPEED_TIME: '60'
-      with:
-        token: ${{ secrets.TOKEN_ACTION }}
-        repository: matrixorigin/CI
-        ref: 7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589
-        persist-credentials: false
-        sparse-checkout: |
-          scripts
-          config
-        sparse-checkout-cone-mode: true
-        path: .ci-workflow
+      uses: matrixorigin/CI/actions/setup-python-udf@32bb18dbd9162583cf847ce7aa18113d972e1328
     - name: Prepare fresh per-job compilation paths
       env:
         GROUP: ${{ inputs.group }}
@@ -168,6 +195,7 @@ jobs:
         echo 'GOMAXPROCS=7' >> "$GITHUB_ENV"
     - id: node_cache
       name: Configure reviewed node cache with private incremental writes
+      if: steps.reader.outputs.site != 'shanghai'
       timeout-minutes: 5
       env:
         CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
@@ -188,14 +216,20 @@ jobs:
       timeout-minutes: 190
       continue-on-error: true
       env:
-        GOPROXY: https://goproxy.cn|https://proxy.golang.org|direct
+        GOPROXY: ${{ steps.reader.outputs.site == 'shanghai' && 'http://goproxy.goproxy.svc.cluster.local|https://goproxy.cn|direct'
+          || 'https://goproxy.cn|https://proxy.golang.org|direct' }}
         CS_COMPILE_CACHE_HIT: 'false'
         GOMAXPROCS: '7'
-        CS_S3_ENV: ${{ startsWith(runner.name, 'cs-mty-') && 'mty' || startsWith(runner.name, 'cs-mnl2-') && 'mnl2' || startsWith(runner.name,
-          'cs-jed-') && 'jed' || startsWith(runner.name, 'cs-ruh-') && 'ruh' || '' }}
-        TEST_S3FS_CS: ${{ startsWith(runner.name, 'cs-mty-') && secrets.CS_S3_MTY_CONFIG || startsWith(runner.name, 'cs-mnl2-')
-          && secrets.CS_S3_MNL2_CONFIG || startsWith(runner.name, 'cs-jed-') && secrets.CS_S3_JED_CONFIG || startsWith(runner.name,
-          'cs-ruh-') && secrets.CS_S3_RUH_CONFIG || '' }}
+        COVERAGE_SITE: ${{ steps.reader.outputs.site }}
+        TEST_S3FS_CS: ${{ (steps.reader.outputs.site == 'mty' && secrets.CS_S3_MTY_CONFIG) ||
+          (steps.reader.outputs.site == 'mnl2' && secrets.CS_S3_MNL2_CONFIG) ||
+          (steps.reader.outputs.site == 'jed' && secrets.CS_S3_JED_CONFIG) ||
+          (steps.reader.outputs.site == 'ruh' && secrets.CS_S3_RUH_CONFIG) || '' }}
+        IDC_ENDPOINT: ${{ steps.reader.outputs.site == 'shanghai' && secrets.S3ENDPOINT || '' }}
+        IDC_REGION: ${{ steps.reader.outputs.site == 'shanghai' && secrets.S3REGION || '' }}
+        IDC_BUCKET: ${{ steps.reader.outputs.site == 'shanghai' && secrets.S3BUCKET || '' }}
+        IDC_KEY: ${{ steps.reader.outputs.site == 'shanghai' && secrets.S3APIKEY || '' }}
+        IDC_SECRET: ${{ steps.reader.outputs.site == 'shanghai' && secrets.S3APISECRET || '' }}
         COVERAGE_UT_TEST_TIMEOUT_SECONDS: '3600'
         COVERAGE_UT_HEARTBEAT_SECONDS: '15'
         COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS: '60'
@@ -221,17 +255,17 @@ jobs:
         }
         trap 'record_unreported_phase_failure "$?"' EXIT
         cd "$GITHUB_WORKSPACE"
-        test "${CS_CACHE_ENV:-}" = "$CS_S3_ENV"
-        echo "Coverage comparison: GOMAXPROCS=${GOMAXPROCS}; package parallelism=${COVERAGE_UT_PACKAGE_PARALLELISM}"
-        case "${CS_S3_ENV:-}" in
-          mty|mnl2|jed|ruh) ;;
-          *) echo '::error::Unknown CS runner environment; refusing to choose another environment storage.'; exit 1 ;;
-        esac
-        test -n "${TEST_S3FS_CS:-}" || { echo '::error::Missing S3 configuration for the selected CS runner.'; exit 1; }
-        export MO_CI_S3_PREFIX="ci-ut/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/group-${COVERAGE_GROUP}"
-        unset endpoint region apikey apisecret bucket TEST_S3FS_ALIYUN TEST_S3FS_QCLOUD
-        echo "- Coverage runner environment: ${CS_S3_ENV}; storage: same-environment CS S3; prefix: ${MO_CI_S3_PREFIX}." >> "$GITHUB_STEP_SUMMARY"
-        echo '::notice::CS S3 mode: COS and OSS provider integration tests are not executed.'
+        if [[ "$COVERAGE_SITE" == shanghai ]]; then
+          source "$RUNNER_TEMP/idc_coverage_s3.sh"
+          configure_idc_coverage_s3 "group-${COVERAGE_GROUP}"
+          unset CS_NODE_CACHE_STATE
+        else
+          test "${CS_CACHE_ENV:-}" = "$COVERAGE_SITE"
+          test -n "${TEST_S3FS_CS:-}" || { echo '::error::Missing local S3 configuration for the selected CS runner.'; exit 1; }
+          export MO_CI_S3_PREFIX="ci-ut/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/group-${COVERAGE_GROUP}"
+          unset endpoint region apikey apisecret bucket TEST_S3FS_ALIYUN TEST_S3FS_QCLOUD
+        fi
+        echo "- Coverage runner environment: ${COVERAGE_SITE}; storage: local S3; prefix: ${MO_CI_S3_PREFIX}." >> "$GITHUB_STEP_SUMMARY"
         coverage_profile="${RUNNER_TEMP}/ut-coverage.out"
         coverage_report="${RUNNER_TEMP}/ut-coverage-report.json"
         coverage_progress="${RUNNER_TEMP}/ut-coverage-progress.txt"
@@ -737,14 +771,14 @@ jobs:
         retention-days: 7
     - id: node_cache_acceptance
       name: Fail closed on any incremental cache validation error
-      if: ${{ always() && !cancelled() && true && steps.node_cache.outcome == 'success' }}
+      if: ${{ always() && !cancelled() && steps.node_cache.outcome == 'success' }}
       timeout-minutes: 5
       run: |
         set -euo pipefail
         python3 .ci-workflow/scripts/node_compile_cache.py accept --state "$RUNNER_TEMP/cs-node-cache/state.json"
     - id: upload_node_cache_failures
       name: Upload sanitized incremental failure evidence
-      if: ${{ always() && !cancelled() && true }}
+      if: ${{ always() && !cancelled() && steps.reader.outcome == 'success' && steps.reader.outputs.site != 'shanghai' }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: node-cache-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.group }}
@@ -759,7 +793,7 @@ jobs:
       timeout-minutes: 5
       continue-on-error: true
       env:
-        ADMISSION_OUTCOME: ${{ steps.admission.outcome }}
+        COVERAGE_SITE: ${{ steps.reader.outputs.site }}
         BUILD_TOOLS_OUTCOME: ${{ steps.build_tools.outcome }}
         NODE_CACHE_OUTCOME: ${{ steps.node_cache.outcome }}
         COVERAGE_OUTCOME: ${{ steps.coverage_ut.outcome }}
@@ -771,9 +805,7 @@ jobs:
         preserve_status=false
         if [[ "$COVERAGE_OUTCOME" != success && "$COVERAGE_OUTCOME" != failure ]]; then
           result=failed
-          if [[ "$ADMISSION_OUTCOME" == failure ]]; then
-            reason=worker_admission_failure
-          elif [[ "$BUILD_TOOLS_OUTCOME" == failure ]]; then
+          if [[ "$BUILD_TOOLS_OUTCOME" == failure ]]; then
             reason=runner_build_dependencies_failure
           elif [[ "$NODE_CACHE_OUTCOME" == failure ]]; then
             reason=node_cache_configuration_failure
@@ -810,7 +842,7 @@ jobs:
           result=failed
           reason=coverage_profile_artifact_upload_failure
         fi
-        if [ "${result}" = 'passed' ] && [ "$CACHE_ACCEPTANCE_OUTCOME" != 'success' ]; then
+        if [[ "${result}" == passed && "$COVERAGE_SITE" != shanghai && "$CACHE_ACCEPTANCE_OUTCOME" != success ]]; then
           result=failed
           reason=incremental_cache_validation_failure
         fi
@@ -864,7 +896,7 @@ jobs:
       continue-on-error: ${{ steps.coverage_ut.outcome == 'failure' }}
       env:
         ACTUAL_RUNNER: ${{ runner.name }}
-        STORAGE_MODE: cs-s3
+        STORAGE_MODE: ${{ steps.reader.outputs.site == 'shanghai' && 'idc-s3' || 'cs-s3' }}
         COVERAGE_OUTCOME: ${{ steps.coverage_ut.outcome }}
       run: |
         set -euo pipefail
@@ -968,7 +1000,7 @@ jobs:
         fi
         exit 1
     - name: Upload persistent tool recovery evidence
-      if: always()
+      if: always() && steps.persistent_toolchain.outcome != 'skipped' && steps.persistent_toolchain.outcome != ''
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: persistent-tools-${{ 'auto' }}-${{ inputs.group }}-${{ github.run_id }}
@@ -976,7 +1008,7 @@ jobs:
         if-no-files-found: ignore
         retention-days: 7
     - name: Upload allowlisted early cache failure evidence
-      if: failure()
+      if: failure() && steps.reader.outcome == 'success' && steps.reader.outputs.site != 'shanghai'
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: cache-failure-${{ 'auto' }}-${{ inputs.group }}-${{ github.run_id }}

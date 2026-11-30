@@ -13,6 +13,10 @@ on:
         required: false
         type: string
         default: ""
+      enable_4_2_dev:
+        description: "Enable the reviewed fixture on the protected 4.2-dev PR route"
+        type: boolean
+        default: false
     outputs:
       coverage_ready:
         description: "Whether the UT coverage profile was eligible to run"
@@ -21,6 +25,11 @@ on:
         description: "Terminal UT coverage producer status"
         value: ${{ jobs['coverage-final-status'].outputs.status || jobs.legacy.outputs.coverage_status }}
     secrets:
+      CS_COVERAGE_CAPACITY_READ: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_JED: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: {required: false}
       CS_COVERAGE_CACHE_READ_TOKEN:
         required: false
       TEST_S3FS_ALIYUN:
@@ -68,13 +77,19 @@ jobs:
       allowed: ${{ steps.entry.outputs.allowed }}
       head_sha: ${{ steps.entry.outputs.head_sha }}
       head_repository: ${{ steps.entry.outputs.head_repository }}
+      runner_labels: ${{ (steps.placement.outcome == 'success' && steps.placement.outputs.runner_labels) || '["",""]' }}
+      captured_at: ${{ steps.placement.outputs.captured_at || '0' }}
     steps:
+      - name: Start the Coverage preflight budget
+        run: echo "COVERAGE_PREFLIGHT_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: matrixorigin/CI
           ref: ${{ job.workflow_sha }}
           path: entry
-          sparse-checkout: scripts/coverage_pr_entry.py
+          sparse-checkout: |
+            scripts/coverage_pr_entry.py
+            scripts/coverage_cs_capacity.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -91,40 +106,8 @@ jobs:
         env:
           CS_PR_METADATA_TOKEN: ${{ secrets.TOKEN_ACTION }}
           CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
+          COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}
         run: PYTHONPATH="$GITHUB_WORKSPACE/reviewed/scripts" python3 entry/scripts/coverage_pr_entry.py
-      - id: check_coverage_secrets
-        if: steps.entry.outputs.route == 'cache'
-        name: Check coverage secrets
-        env:
-          CS_S3_MTY_CONFIG: ${{ secrets.CS_S3_MTY_CONFIG }}
-          CS_S3_MNL2_CONFIG: ${{ secrets.CS_S3_MNL2_CONFIG }}
-          CS_S3_JED_CONFIG: ${{ secrets.CS_S3_JED_CONFIG }}
-          CS_S3_RUH_CONFIG: ${{ secrets.CS_S3_RUH_CONFIG }}
-          IN_ORG: "1"
-          SAFE_LABEL: "0"
-        run: |
-          set -euo pipefail
-          missing=()
-          for name in CS_S3_MTY_CONFIG CS_S3_MNL2_CONFIG CS_S3_JED_CONFIG CS_S3_RUH_CONFIG; do
-            if [ -z "${!name:-}" ]; then
-              missing+=("${name}")
-            fi
-          done
-          if [ "${#missing[@]}" -eq 0 ]; then
-            echo 'ready=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'ready=false' >> "$GITHUB_OUTPUT"
-            if [ "${IN_ORG}" = '1' ] || [ "${SAFE_LABEL}" = '1' ]; then
-              echo "::error::CS runner S3 configurations must be set before enabling Coverage: ${missing[*]}"
-              exit 1
-            fi
-            echo "::notice::UT coverage skipped because required secrets are unavailable: ${missing[*]}"
-          fi
-      - name: Check durable cache grants before runner allocation
-        if: steps.entry.outputs.route == 'cache'
-        env:
-          CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
-        run: python3 reviewed/scripts/node_cache_native_pvc_catalog.py preflight
       - name: Retain the authorized PR head receipt
         if: steps.entry.outputs.route == 'cache'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -132,6 +115,21 @@ jobs:
           name: real-pr-snapshot-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/real-pr-authorization.json
           if-no-files-found: error
+      - id: placement
+        name: Select Coverage runners using verified CS capacity
+        if: steps.entry.outputs.allowed == 'true' && github.run_attempt == 1
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CS_COVERAGE_CAPACITY_READ: ${{ secrets.CS_COVERAGE_CAPACITY_READ }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+          CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
+        run: |
+          if (( $(date +%s) - COVERAGE_PREFLIGHT_STARTED < 240 )); then
+            python3 -I entry/scripts/coverage_cs_capacity.py --placement
+          fi
   # For PRs outside the tested trust/base scope, keep the pre-cutover CI path.
   legacy:
     needs: check_coverage_eligibility
@@ -149,28 +147,29 @@ jobs:
       S3APIKEY: ${{ secrets.S3APIKEY }}
       S3APISECRET: ${{ secrets.S3APISECRET }}
       S3BUCKET: ${{ secrets.S3BUCKET }}
-  ut-coverage-linux-x86:
-    name: UT Coverage group ${{ matrix.group }} on Ubuntu/x86
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        group:
-        - 0
-        - 1
+  recoverable-coverage:
+    name: Route Coverage group ${{ matrix.group }}
     needs: check_coverage_eligibility
     if: needs.check_coverage_eligibility.outputs.allowed == 'true'
-    uses: ./.github/workflows/coverage-worker-cs.yaml
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1]
+    uses: ./.github/workflows/coverage-queue-handoff.yaml
     with:
       group: ${{ matrix.group }}
       source: ${{ needs.check_coverage_eligibility.outputs.head_repository }}
       head: ${{ needs.check_coverage_eligibility.outputs.head_sha }}
+      enable_4_2_dev: ${{ inputs.enable_4_2_dev }}
+      runner_label: ${{ fromJSON(needs.check_coverage_eligibility.outputs.runner_labels)[matrix.group] }}
+      captured_at: ${{ needs.check_coverage_eligibility.outputs.captured_at }}
     secrets: inherit
   merge-coverage-groups:
-    needs:
-    - check_coverage_eligibility
-    - ut-coverage-linux-x86
-    if: ${{ needs.ut-coverage-linux-x86.result == 'success' }}
+    needs: [check_coverage_eligibility, recoverable-coverage]
+    if: needs.recoverable-coverage.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -233,7 +232,6 @@ jobs:
   coverage-final-status:
     needs:
     - check_coverage_eligibility
-    - ut-coverage-linux-x86
     - merge-coverage-groups
     if: ${{ always() && !cancelled() && needs.check_coverage_eligibility.outputs.allowed == 'true' }}
     runs-on: ubuntu-latest
@@ -242,10 +240,9 @@ jobs:
     steps:
     - id: result
       env:
-        GROUP_RESULT: ${{ needs.ut-coverage-linux-x86.result }}
         MERGE_RESULT: ${{ needs.merge-coverage-groups.result }}
       run: |
-        if [ "$GROUP_RESULT" = success ] && [ "$MERGE_RESULT" = success ]; then
+        if [ "$MERGE_RESULT" = success ]; then
           echo 'status=passed' >> "$GITHUB_OUTPUT"
         else
           echo 'status=failed' >> "$GITHUB_OUTPUT"

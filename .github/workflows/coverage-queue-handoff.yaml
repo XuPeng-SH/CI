@@ -5,13 +5,17 @@ on:
       group: {type: number, required: true}
       head: {type: string, required: true}
       source: {type: string, required: true}
-      enable_cs_site_retry: {type: boolean, default: false}
-      enable_cs_first_pool: {type: boolean, default: false}
-      first_pool_snapshot: {type: string, default: ''}
+      runner_label: {type: string, default: ''}
+      captured_at: {type: string, default: '0'}
       enable_4_2_dev: {type: boolean, required: false, default: false}
     secrets:
       TOKEN_ACTION: {required: false}
       CS_COVERAGE_CACHE_READ_TOKEN: {required: false}
+      CS_COVERAGE_CAPACITY_READ: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_JED: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: {required: false}
+      CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: {required: false}
 permissions:
   contents: read
 jobs:
@@ -39,6 +43,7 @@ jobs:
         ref: ${{ job.workflow_sha }}
         sparse-checkout: |
           scripts/coverage_standby.py
+          scripts/coverage_cs_capacity.py
           scripts/coverage_pr_entry.py
         sparse-checkout-cone-mode: false
         persist-credentials: false
@@ -78,19 +83,22 @@ jobs:
         path: ${{ runner.temp }}/real-pr-authorization.json
         if-no-files-found: error
     - id: select
-      name: Find a CS runner or use Shanghai standby
+      name: Reserve a runner with bounded reassignment
       timeout-minutes: 85
       env:
         PR: ${{ github.event.pull_request.number }}
         GROUP: ${{ inputs.group }}
         HEAD: ${{ inputs.head }}
         SOURCE: ${{ inputs.source }}
-        COVERAGE_CS_SITE_RETRY: ${{ inputs.enable_cs_site_retry }}
-        COVERAGE_CS_FIRST_POOL_ENABLED: ${{ inputs.enable_cs_first_pool }}
-        COVERAGE_CS_FIRST_POOL_SNAPSHOT: ${{ inputs.first_pool_snapshot }}
-        COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}
+        COVERAGE_INITIAL_LABEL: ${{ inputs.runner_label }}
+        COVERAGE_PLACEMENT_CAPTURED_AT: ${{ inputs.captured_at }}
+        CS_COVERAGE_CAPACITY_READ: ${{ secrets.CS_COVERAGE_CAPACITY_READ }}
+        CS_COVERAGE_CAPACITY_KUBECONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+        CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+        CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+        CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
         ACTIONS_TOKEN: ${{ github.token }}
-      run: python3 -I scripts/coverage_standby.py choose
+      run: python3 -m scripts.coverage_standby choose
     - name: Release exactly one worker
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
@@ -106,10 +114,9 @@ jobs:
         CHILD: ${{ steps.select.outputs.child }}
         POOL: ${{ steps.select.outputs.pool }}
         GROUP: ${{ inputs.group }}
-        COVERAGE_CS_SITE: ${{ steps.select.outputs.site }}
         COVERAGE_CS_SCALE_SET: ${{ steps.select.outputs.scale_set }}
         ACTIONS_TOKEN: ${{ github.token }}
-      run: python3 -I scripts/coverage_standby.py wait
+      run: python3 -m scripts.coverage_standby wait
     - name: Cancel the selected worker if the selector stops
       if: >-
         ${{ always() && steps.wait.outcome != 'success' &&
@@ -122,7 +129,7 @@ jobs:
         SOURCE: ${{ inputs.source }}
         PR: ${{ github.event.pull_request.number }}
         ACTIONS_TOKEN: ${{ github.token }}
-      run: python3 -I scripts/coverage_standby.py revoke
+      run: python3 -m scripts.coverage_standby revoke
   collect:
     name: Collect Group ${{ inputs.group }} coverage
     needs: select

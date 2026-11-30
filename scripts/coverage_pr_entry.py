@@ -94,8 +94,7 @@ def route(ctx, event, live, member_status, verify_s3_fixture, *, enable_4_2_dev=
     # Never use an arbitrary caller-selected head, runner label or environment.
     # Draft and PR type labels do not alter CS eligibility. The old path
     # still enforces its own org/safe-to-test eligibility.
-    # Only the standby entry accepts an explicit rollout input. The old
-    # coverage-ut.yaml@main caller does not opt in, even after this change merges.
+    # Release callers explicitly opt in once their fixture is reviewed.
     cache_base = base == "main" or (base == RELEASE_BASE and enable_4_2_dev)
     if not cache_base or live["head"]["repo"]["archived"] or member_status != 204:
         return {"route": "legacy", "allowed": "false"}
