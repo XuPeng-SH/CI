@@ -22,11 +22,11 @@ S3_FIXTURE_BLOBS = {
                       "dad119552630af938c2b964edda003c5e7558bbb",
                       "175baafdb48327d40c671730ca074a1de14ddbc2"},  # MatrixOne #32992
 }
-# Reviewed files from the merged MatrixOne #33247 tree. Keep in sync with
-# scripts/testdata/coverage_4_2_fixture.json.
+# Reviewed 4.2-dev fixtures from MatrixOne #33247 and the region lookup
+# cancellation tests in #33388. Keep in sync with coverage_4_2_fixture.json.
 RELEASE_S3_FIXTURE_BLOBS = {
     "cs_s3_fixture_test.go": {"a91374a7d7e0077d14358abe8f6038dd5b076833"},
-    "object_storage_arguments_test.go": {"711879784db29ccd0f218523b3d9e631d6f43833"},
+    "object_storage_arguments_test.go": {"39b3b0bb1cf8f6cd07061a9ac7b4ddc0e2f13d4e"},
     "object_storage_test.go": {"3021f8e44f2ee81754d57da3736ab1bde8f138da"},
     "s3_fs_test.go": {"166f8a7c163aaaf27ea4e9294c15b5946cc801a3"},
 }
