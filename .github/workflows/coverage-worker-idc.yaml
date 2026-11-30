@@ -82,7 +82,7 @@ jobs:
       with:
         setup-java: false
         go-version-file: ${{ github.workspace }}/go.mod
-    - uses: matrixorigin/CI/actions/setup-python-udf@4670989748419fb169f88282cf05fb690ea91074
+    - uses: matrixorigin/CI/actions/setup-python-udf@32bb18dbd9162583cf847ce7aa18113d972e1328
       if: hashFiles('pkg/udf/python/worker/requirements.txt') != ''
     - name: Run the reviewed Coverage UT group, cold build allowed
       id: coverage_ut
