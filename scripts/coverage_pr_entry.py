@@ -11,25 +11,14 @@ PROJECT = "matrixorigin/matrixone"
 ENTRY = PROJECT + "/.github/workflows/entrypoint.yaml@refs/heads/main"
 RELEASE_BASE = "4.2-dev"
 RELEASE_ENTRY = PROJECT + f"/.github/workflows/entrypoint.yaml@refs/heads/{RELEASE_BASE}"
-# Reviewed fixture blobs from MatrixOne #32590, #33443 and the current
-# main variants of s3_fs_test.go. Unknown variants stay on legacy until reviewed.
-S3_FIXTURE_BLOBS = {
-    "cs_s3_fixture_test.go": {"250da6016644c44c6d8750b160e7391f5944fe02",
-                              "8fc4710344574ac35163872e006e9a64c11948b3"},
-    "object_storage_arguments_test.go": {"24c979e693c1456ef9d82e6eb96da7f5de355347"},
-    "object_storage_test.go": {"27664e29685578d5947e466dcbb6a882d1327ea9"},
-    "s3_fs_test.go": {"99e213a8b103ac9e06d583d81ebcc9000f3006bf",
-                      "dad119552630af938c2b964edda003c5e7558bbb",
-                      "175baafdb48327d40c671730ca074a1de14ddbc2"},  # MatrixOne #32992
+S3_TESTS = ("cs_s3_fixture_test", "object_storage_arguments_test", "object_storage_test", "s3_fs_test")
+FIXTURE_QUERY = """
+query($ancestor: GitObjectID!, $owner: String!, $name: String!, $head: GitObjectID!) {
+  target: repository(owner: "matrixorigin", name: "matrixone") { object(oid: $ancestor) { ...Fixture } }
+  source: repository(owner: $owner, name: $name) { object(oid: $head) { ...Fixture } }
 }
-# Reviewed files from the merged MatrixOne #33247 tree. Keep in sync with
-# scripts/testdata/coverage_4_2_fixture.json.
-RELEASE_S3_FIXTURE_BLOBS = {
-    "cs_s3_fixture_test.go": {"a91374a7d7e0077d14358abe8f6038dd5b076833"},
-    "object_storage_arguments_test.go": {"711879784db29ccd0f218523b3d9e631d6f43833"},
-    "object_storage_test.go": {"3021f8e44f2ee81754d57da3736ab1bde8f138da"},
-    "s3_fs_test.go": {"166f8a7c163aaaf27ea4e9294c15b5946cc801a3"},
-}
+fragment Fixture on Commit {
+""" + "\n".join(f'  {name}: file(path: "pkg/fileservice/{name}.go") {{ mode oid }}' for name in S3_TESTS) + "\n}"
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -37,29 +26,49 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def has_s3_fixture(source, sha, token, *, base="main"):
-    approved_blobs = {"main": S3_FIXTURE_BLOBS, RELEASE_BASE: RELEASE_S3_FIXTURE_BLOBS}.get(base)
-    if approved_blobs is None:
-        return False
-    request = Request(f"https://api.github.com/repos/{source}/contents/pkg/fileservice?ref={sha}",
-                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+def github_json(path, token, payload=None):
+    request = Request("https://api.github.com/" + path,
+                      data=None if payload is None else json.dumps(payload).encode(),
+                      headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    with build_opener(NoRedirect).open(request, timeout=10) as response:
+        limit = 128 * 1024
+        size = response.getheader("Content-Length")
+        raw = response.read(limit + 1)
+        if len(raw) > limit or (size is not None and len(raw) != int(size)):
+            raise ValueError("incomplete GitHub response")
+    return json.loads(raw)
+
+
+def regular_blob(entry):
+    if entry and entry["mode"] in (0o100644, 0o100755):
+        return entry["oid"]
+    return None
+
+
+def matches_target_fixture(source, sha, base, token):
     try:
-        with build_opener(NoRedirect).open(request, timeout=10) as response:
-            limit = 512 * 1024
-            size = response.getheader("Content-Length")
-            raw = response.read(limit + 1)
-            # A bounded read can return early without raising IncompleteRead.
-            if len(raw) > limit or (size is not None and len(raw) != int(size)):
+        # GitHub includes the merge base on every page and the changed-file patches only on page one.
+        comparison = github_json(f"repos/{PROJECT}/compare/{base}...{sha}?page=2&per_page=1", token)
+        ancestor = comparison["merge_base_commit"]["sha"]
+        if not re.fullmatch(r"[0-9a-f]{40}", ancestor):
+            raise ValueError("invalid merge base")
+        owner, repo = source.split("/")
+        variables = {"ancestor": ancestor, "owner": owner, "name": repo, "head": sha}
+        result = github_json("graphql", token, {"query": FIXTURE_QUERY, "variables": variables})
+        if "errors" in result:
+            raise ValueError("incomplete fixture query")
+        target = result["data"]["target"]["object"]
+        head = result["data"]["source"]["object"]
+        for name in S3_TESTS:
+            expected = regular_blob(target[name])
+            if not expected or not re.fullmatch(r"[0-9a-f]{40}", expected) or regular_blob(head[name]) != expected:
+                print(f"::notice::Using Shanghai Coverage. pkg/fileservice/{name}.go is missing or differs "
+                      f"from the merge base with {base} ({ancestor[:12]}).")
                 return False
-            entries = json.loads(raw)
-    except (OSError, HTTPException, ValueError):
+        return True
+    except (OSError, HTTPException, ValueError, KeyError, TypeError):
+        print(f"::notice::Using Shanghai Coverage. GitHub could not verify the S3 test files against {PROJECT}@{base}.")
         return False
-    if not isinstance(entries, list):
-        return False
-    blobs = {item.get("name"): item.get("sha") for item in entries
-             if isinstance(item, dict) and item.get("type") == "file"
-             and isinstance(item.get("name"), str) and isinstance(item.get("sha"), str)}
-    return all(blobs.get(name) in approved for name, approved in approved_blobs.items())
 
 
 def require(ok, reason):
@@ -95,7 +104,6 @@ def route(ctx, event, live, member_status, verify_s3_fixture, *, enable_4_2_dev=
     # Never use an arbitrary caller-selected head, runner label or environment.
     # Draft and PR type labels do not alter CS eligibility. The old path
     # still enforces its own org/safe-to-test eligibility.
-    # Release callers explicitly opt in once their fixture is reviewed.
     cache_base = base == "main" or (base == RELEASE_BASE and enable_4_2_dev)
     if not cache_base or live["head"]["repo"]["archived"] or member_status != 204:
         return {"route": "legacy", "allowed": "false"}
@@ -127,11 +135,7 @@ def main():
             if not (attempt.isascii() and attempt.isdecimal() and int(attempt) > 1
                     and (source, sha) == (admitted_source, admitted_head)):
                 return False
-            if base == "main":
-                return True
-        if base == RELEASE_BASE:
-            return has_s3_fixture(source, sha, token, base=base)
-        return has_s3_fixture(source, sha, token)
+        return matches_target_fixture(source, sha, base, token)
 
     result = route(ctx, event, pr, status, verify_fixture,
                    enable_4_2_dev=os.environ.get("COVERAGE_ENABLE_4_2_DEV") == "true")

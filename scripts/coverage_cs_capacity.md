@@ -1,5 +1,13 @@
 # Coverage runner placement
 
+For an eligible PR to `main` or `4.2-dev`, the entry workflow checks that the
+four S3 test files used with site credentials match the PR's common ancestor
+with the protected target branch. A PR that inherits those files stays eligible
+as the target advances. Changes to the fixture in the PR, missing files, or
+incomplete GitHub metadata send that PR to Shanghai's legacy Coverage job.
+The preflight logs the reason. Workers require the S3 tests to pass before
+publishing coverage.
+
 The protected PR workflow authorizes the exact head before choosing a
 runner. Its control runner reads ARC state for both
 groups under one 15-second budget. When it sees two spare online runners,
