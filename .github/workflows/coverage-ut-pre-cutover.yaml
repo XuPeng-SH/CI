@@ -246,7 +246,7 @@ jobs:
         timeout-minutes: 190
         continue-on-error: true
         env:
-          GOPROXY: http://goproxy.goproxy.svc.cluster.local,https://goproxy.cn,https://proxy.golang.org
+          GOPROXY: http://goproxy.goproxy.svc.cluster.local|https://goproxy.cn|https://proxy.golang.org
           COVERAGE_UT_TEST_TIMEOUT_SECONDS: "3600"
           # The go test package deadline below is 20m; it must leave time for
           # the runner's 60m whole-suite deadline and diagnostics.
