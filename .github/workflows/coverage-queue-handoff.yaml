@@ -1,4 +1,4 @@
-name: Admit and collect one coverage group
+name: Admit and wait for one coverage group
 on:
   workflow_call:
     inputs:
@@ -8,6 +8,13 @@ on:
       runner_label: {type: string, default: ''}
       captured_at: {type: string, default: '0'}
       enable_4_2_dev: {type: boolean, required: false, default: false}
+    # Matrix outputs are shared by name. Each group publishes only its own ID,
+    # including when GitHub reruns just the failed group.
+    outputs:
+      group0_child:
+        value: ${{ inputs.group == 0 && jobs.select.outputs.child || '' }}
+      group1_child:
+        value: ${{ inputs.group == 1 && jobs.select.outputs.child || '' }}
     secrets:
       TOKEN_ACTION: {required: false}
       CS_COVERAGE_CACHE_READ_TOKEN: {required: false}
@@ -130,40 +137,3 @@ jobs:
         PR: ${{ github.event.pull_request.number }}
         ACTIONS_TOKEN: ${{ github.token }}
       run: python3 -m scripts.coverage_standby revoke
-  collect:
-    name: Collect Group ${{ inputs.group }} coverage
-    needs: select
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    permissions:
-      contents: read
-      actions: read
-    steps:
-    - name: Collect selected child's skips
-      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ needs.select.outputs.child }}
-        name: ut-coverage-skips-group-${{ inputs.group }}-${{ needs.select.outputs.child }}-1
-        path: ${{ runner.temp }}/skips
-    - name: Retain skips in parent's original generation
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-      with:
-        name: ut-coverage-skips-group-${{ inputs.group }}-${{ github.run_id }}-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/skips/*
-        if-no-files-found: error
-        retention-days: 7
-    - name: Collect selected child's profile
-      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ needs.select.outputs.child }}
-        name: ut-coverage-group-${{ inputs.group }}-generation-${{ needs.select.outputs.child }}-1
-        path: ${{ runner.temp }}/profile
-    - name: Retain profile in parent's original generation
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-      with:
-        name: ut-coverage-group-${{ inputs.group }}-generation-${{ github.run_id }}-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/profile/ut-coverage.out
-        if-no-files-found: error
-        retention-days: 7

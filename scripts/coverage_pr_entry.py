@@ -19,7 +19,8 @@ S3_FIXTURE_BLOBS = {
     "object_storage_arguments_test.go": {"24c979e693c1456ef9d82e6eb96da7f5de355347"},
     "object_storage_test.go": {"27664e29685578d5947e466dcbb6a882d1327ea9"},
     "s3_fs_test.go": {"99e213a8b103ac9e06d583d81ebcc9000f3006bf",
-                      "dad119552630af938c2b964edda003c5e7558bbb"},
+                      "dad119552630af938c2b964edda003c5e7558bbb",
+                      "175baafdb48327d40c671730ca074a1de14ddbc2"},  # MatrixOne #32992
 }
 # Reviewed files from the merged MatrixOne #33247 tree. Keep in sync with
 # scripts/testdata/coverage_4_2_fixture.json.

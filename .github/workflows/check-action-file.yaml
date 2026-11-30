@@ -27,6 +27,8 @@ on:
       - 'scripts/coverage_standby.py'
       - 'scripts/test_coverage_standby.py'
       - 'scripts/coverage_cs_capacity.py'
+      - 'scripts/coverage_preflight_placement.sh'
+      - 'scripts/coverage_two_groups_merge.py'
       - 'scripts/test_coverage_cs_capacity.py'
       - 'scripts/coverage_pr_entry.py'
       - 'scripts/test_coverage_pr_entry.py'

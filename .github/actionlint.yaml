@@ -30,6 +30,8 @@ paths:
     ignore:
       # Reusable-workflow-only contexts are supplied by MatrixOne callers.
       - 'property "workflow_(repository|sha)" is not defined'
+      # actionlint 1.7.12 omits jobs.<job_id>.result from reusable workflow outputs.
+      - 'property "result" is not defined in object type \{outputs:'
   .github/workflows/e2e-compose-parallel.yaml:
     ignore:
       - 'constant expression "false" in condition'

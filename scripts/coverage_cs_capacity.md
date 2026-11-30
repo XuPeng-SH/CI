@@ -1,7 +1,7 @@
 # Coverage runner placement
 
 The protected PR workflow authorizes the exact head before choosing a
-runner. Its existing hosted eligibility job reads ARC state for both
+runner. Its control runner reads ARC state for both
 groups under one 15-second budget. When it sees two spare online runners,
 both groups request the shared CS label. At the first dispatch, the selector
 refreshes any preflight decision older than three minutes. This includes time
@@ -99,7 +99,7 @@ DirectPV drives and ARC autoscaling runner sets, ephemeral runner sets
 and ephemeral runners in `cicd`. Use the exact read-only identity to
 verify these grants and confirm that Secret access and mutating verbs
 are denied. The placement output carries group labels and a snapshot timestamp.
-The credentials are only used by hosted preflight and recovery steps.
+Only authorized preflight and recovery steps receive these credentials.
 
 Run `python3 -m scripts.coverage_cs_capacity` to inspect the same
 capacity data. It writes aggregate JSON to stdout and reports

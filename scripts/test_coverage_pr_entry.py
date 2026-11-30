@@ -209,6 +209,21 @@ class EntryTest(unittest.TestCase):
         worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
         self.assertLess(worker.index("scripts.coverage_standby admit"), worker.index("Checkout MatrixOne source"))
 
+    def test_optional_preflight_cannot_start_tools_after_its_budget(self):
+        workflow = (ROOT / ".github/workflows/coverage-ut.yaml").read_text()
+        step = workflow.split("      - id: placement\n", 1)[1].split("\n  #", 1)[0]
+        command = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe = root / "entry/scripts/coverage_preflight_placement.sh"
+            probe.parent.mkdir(parents=True)
+            probe.write_text("touch started\n")
+            for started_at, expected in (("$(date +%s)", True), ("$(($(date +%s) - 250))", False)):
+                with self.subTest(started_at=started_at):
+                    subprocess.run(["bash", "-ec", f"COVERAGE_PREFLIGHT_STARTED={started_at}\n{command}"], cwd=root, check=True)
+                    self.assertEqual((root / "started").exists(), expected)
+                    (root / "started").unlink(missing_ok=True)
+
     def test_actual_placement_guard(self):
         wf = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
         block = wf.split("    - id: reader\n",1)[1].split("\n    - ",1)[0]
@@ -472,7 +487,6 @@ class EntryTest(unittest.TestCase):
         caller = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
         for output in ("coverage_ready:", "coverage_status:", "bvt_generation:"):
             self.assertIn(output, caller.split("jobs:\n", 1)[0])
-        self.assertIn("python3 scripts/coverage_group_collect.py", caller)
         self.assertIn("python3 scripts/coverage_two_groups_merge.py", caller)
 
     def test_fallback_keeps_the_legacy_body_with_updated_runner_and_storage_policy(self):

@@ -1325,8 +1325,9 @@ class Queue(unittest.TestCase):
 
     def test_failed_only_job_boundary(self):
         from pathlib import Path
-        wf = (Path(__file__).resolve().parents[1]/'.github/workflows/coverage-queue-handoff.yaml').read_text()
-        selector, collector = wf.split('  collect:\n')
+        workflows = Path(__file__).resolve().parents[1] / '.github/workflows'
+        selector = (workflows / 'coverage-queue-handoff.yaml').read_text()
+        collector = (workflows / 'coverage-ut.yaml').read_text().split('  merge-coverage-groups:\n', 1)[1]
         for name in (s.GRANT_STEP, s.WAIT_STEP, s.REVOKE_STEP):
             self.assertEqual(selector.count(f'name: {name}\n'), 1)
         self.assertLess(selector.index('scripts.coverage_standby choose'), selector.index('scripts.coverage_standby wait'))
@@ -1338,6 +1339,10 @@ class Queue(unittest.TestCase):
         self.assertIn('real-pr-retry-', selector)
         self.assertNotIn('scripts.coverage_standby wait', collector)
         self.assertIn('actions: read', collector)
+        for group in (0, 1):
+            child = '${{ needs.recoverable-coverage.outputs.group%d_child }}' % group
+            for artifact in (f'ut-coverage-skips-group-{group}-', f'ut-coverage-group-{group}-generation-'):
+                self.assertIn(f'run-id: {child}\n        name: {artifact}{child}-1', collector)
         self.assertLess(s.CAPACITY_RECHECK_SECONDS, s.SELECTOR_RESERVATION_SECONDS)
 
 
