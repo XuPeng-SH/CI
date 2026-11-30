@@ -12,8 +12,19 @@ runs:
         set -euo pipefail
         udf_venv=$(mktemp -d "$RUNNER_TEMP/python-udf.XXXXXX")
         python3 -m venv "$udf_venv"
+        requirements=pkg/udf/python/worker/requirements.txt
+        requirements_hash=$(sha256sum "$requirements" | cut -d ' ' -f 1)
+        python_abi=$("$udf_venv/bin/python3" -c 'import sys; print(sys.implementation.cache_tag)')
+        wheelhouse="${RUNNER_TOOL_CACHE:-}/python-udf-wheels/$(uname -m)/$python_abi/$requirements_hash"
+        if [[ -n "${RUNNER_TOOL_CACHE:-}" && -d "$wheelhouse" ]]; then
+          echo 'Installing Python UDF wheels from the runner image'
+          pip_source=(--no-index --find-links "$wheelhouse")
+        else
+          echo 'Installing Python UDF wheels from the package index'
+          pip_source=(--retries 2 --timeout 30)
+        fi
         "$udf_venv/bin/python3" -m pip install --disable-pip-version-check --only-binary=:all: \
-          --retries 2 --timeout 30 -r pkg/udf/python/worker/requirements.txt
+          "${pip_source[@]}" -r "$requirements"
         "$udf_venv/bin/python3" -c 'import sys, pyarrow, pyarrow.flight; print(sys.executable, pyarrow.__version__, pyarrow.__file__)'
         # Go tests resolve python3 from PATH; child workers must inherit exactly
         # the interpreter into which this step installed the pinned requirements.
