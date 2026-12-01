@@ -174,10 +174,33 @@ jobs:
         # setup-go adds its bin to PATH. Infer its root without the PVC Go's GOROOT.
         selected=$(env -u GOROOT GOTOOLCHAIN=local go env GOROOT)
         printf 'GOROOT=%s\n' "$selected" >> "$GITHUB_ENV"
+    - id: python_udf_image_cache
+      name: Expose preinstalled Python UDF tools in the worker tool cache
+      if: steps.reader.outputs.site != 'shanghai' && hashFiles('pkg/udf/python/worker/requirements.txt') != ''
+      run: |
+        set -euo pipefail
+        [[ -n "${CS_COVERAGE_PYTHON_CACHE:-}" ]] || exit 0
+        # Link completed versions individually so setup-python can still install another version.
+        mkdir -p "$RUNNER_TOOL_CACHE/Python"
+        for marker in "$CS_COVERAGE_PYTHON_CACHE"/Python/*/x64.complete; do
+          [[ -f "$marker" ]] || continue
+          version="${marker%/x64.complete}"
+          target="$RUNNER_TOOL_CACHE/Python/${version##*/}"
+          if [[ ! -e "$target" && ! -L "$target" ]]; then
+            ln -sT -- "$version" "$target"
+          fi
+        done
+        wheels="$CS_COVERAGE_PYTHON_CACHE/python-udf-wheels"
+        target="$RUNNER_TOOL_CACHE/python-udf-wheels"
+        if [[ -d "$wheels" && ! -e "$target" && ! -L "$target" ]]; then
+          ln -sT -- "$wheels" "$target"
+        fi
     - name: Prepare Python UDF contract tests
       if: ${{ hashFiles('pkg/udf/python/worker/requirements.txt') != '' }}
       timeout-minutes: 5
       uses: matrixorigin/CI/actions/setup-python-udf@32bb18dbd9162583cf847ce7aa18113d972e1328
+      env:
+        PIP_CACHE_DIR: ${{ runner.temp }}/python-udf-pip-cache
     - name: Prepare fresh per-job compilation paths
       env:
         GROUP: ${{ inputs.group }}

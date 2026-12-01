@@ -468,12 +468,24 @@ class EntryTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(('        phase_start discover_packages\n' + measured).encode()).hexdigest(),
                          "246b1f9fdc0a690de3afe511b62c90e24b2d2f6c3040faac2e083505b9232ea4")
         caller = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
-        for output in ("coverage_ready:", "coverage_status:", "bvt_generation:"):
+        for output in ("coverage_ready:", "coverage_status:", "ut_group_runs:", "bvt_generation:"):
             self.assertIn(output, caller.split("jobs:\n", 1)[0])
-        self.assertIn("python3 scripts/coverage_two_groups_merge.py", caller)
+        final = (ROOT/".github/workflows/coverage-merge.yaml").read_text()
+        self.assertNotIn("merge-coverage-groups:", caller)
+        self.assertIn("coverage_two_groups_merge.py", final)
+        self.assertIn("ut_group_runs:", final.split("jobs:\n", 1)[0])
 
     def test_fallback_keeps_the_legacy_body_with_updated_runner_and_storage_policy(self):
         s = (ROOT/".github/workflows/coverage-ut-pre-cutover.yaml").read_text()
+        # Additive output wiring must leave the selected tests and their runner body intact.
+        for declaration in (
+            '      coverage_artifact_id:\n'
+            '        description: "Artifact published by the single UT coverage producer"\n'
+            "        value: ${{ jobs['ut-coverage-linux-x86'].outputs.coverage_artifact_id }}\n",
+            "      coverage_artifact_id: ${{ steps.upload_coverage_profile.outputs['artifact-id'] }}\n",
+        ):
+            self.assertEqual(s.count(declaration), 1)
+            s = s.replace(declaration, "")
         checkout = "repository: matrixorigin/CI\n          ref: "+LEGACY_HELPER_SHA
         self.assertEqual(s.count(checkout), 1)
         runner = ("    # Keep both routes for main and 4.2-dev on the shared CS and Shanghai pools.\n"

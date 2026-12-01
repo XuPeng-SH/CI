@@ -18,6 +18,10 @@ on:
         required: false
         type: string
         default: ""
+    outputs:
+      coverage_artifact_id:
+        description: "Artifact published by the Compose coverage producer"
+        value: ${{ jobs.multi-CN-bvt-docker-compose-proxy.outputs.coverage_artifact_id }}
     secrets:
       TOKEN_ACTION:
         description: "Token for checkout (e.g. pull from fork/private)"
@@ -212,6 +216,8 @@ jobs:
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-22.04' }}
     name: multi cn e2e bvt test docker compose(PROXY)
     timeout-minutes: 75
+    outputs:
+      coverage_artifact_id: ${{ steps.upload_coverage.outputs['artifact-id'] }}
     steps:
       - name: Pre Clean Some Unneeded Images
         run: |
@@ -525,7 +531,8 @@ jobs:
             echo '::warning::Compose BVT coverage unavailable because BVT did not finish successfully'
           fi
 
-      - name: Upload Compose BVT coverage
+      - id: upload_coverage
+        name: Upload Compose BVT coverage
         if: ${{ always() && !cancelled() }}
         uses: matrixorigin/CI/actions/upload-artifact-with-retry@main
         with:

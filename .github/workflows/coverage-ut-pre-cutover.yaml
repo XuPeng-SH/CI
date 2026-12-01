@@ -20,6 +20,9 @@ on:
       coverage_status:
         description: "Terminal UT coverage producer status"
         value: ${{ jobs['ut-coverage-linux-x86'].outputs.status }}
+      coverage_artifact_id:
+        description: "Artifact published by the single UT coverage producer"
+        value: ${{ jobs['ut-coverage-linux-x86'].outputs.coverage_artifact_id }}
     secrets:
       TOKEN_ACTION:
         description: "Token for checkout (e.g. pull from fork/private)"
@@ -144,6 +147,7 @@ jobs:
     name: UT Coverage on Ubuntu/x86
     outputs:
       status: ${{ steps.coverage_status.outputs.status }}
+      coverage_artifact_id: ${{ steps.upload_coverage_profile.outputs['artifact-id'] }}
     needs: [check_coverage_eligibility]
     if: ${{ needs.check_coverage_eligibility.outputs.allowed == 'true' }}
     environment: ci

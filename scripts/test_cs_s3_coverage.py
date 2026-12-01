@@ -53,6 +53,37 @@ class CSS3CoverageTest(unittest.TestCase):
         self.assertIn("COVERAGE_UT_PACKAGE_PARALLELISM: '7'", WORKFLOW)
         self.assertIn('COVERAGE_GROUP: ${{ inputs.group }}', WORKFLOW)
 
+    def test_preinstalled_python_links_only_completed_versions_in_job_tool_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_cache = root / "work" / "_tool"
+            go = job_cache / "go" / "1.27.1"
+            go.mkdir(parents=True)
+            env = {"PATH": os.environ["PATH"], "RUNNER_TOOL_CACHE": str(job_cache)}
+            command = ["bash", "-c", step_script("python_udf_image_cache")]
+            subprocess.run(command, env=env, check=True, capture_output=True)
+            self.assertEqual(list(job_cache.iterdir()), [job_cache / "go"])
+
+            image_cache = root / "image"
+            baked = image_cache / "Python" / "3.12.16"
+            existing = job_cache / "Python" / "3.12.15"
+            for version in (baked, image_cache / "Python" / existing.name):
+                version.mkdir(parents=True)
+                (version / "x64.complete").touch()
+            (image_cache / "Python" / "3.12.17").mkdir()
+            wheels = image_cache / "python-udf-wheels"
+            wheels.mkdir()
+            existing.mkdir(parents=True)
+
+            env["CS_COVERAGE_PYTHON_CACHE"] = str(image_cache)
+            for _ in range(2):
+                subprocess.run(command, env=env, check=True, capture_output=True)
+            self.assertEqual((job_cache / "Python" / baked.name).readlink(), baked)
+            self.assertEqual((job_cache / wheels.name).readlink(), wheels)
+            self.assertFalse((job_cache / "Python" / "3.12.17").exists())
+            self.assertFalse(existing.is_symlink())
+            self.assertTrue(go.is_dir())
+
     def test_runner_selects_only_its_own_storage(self):
         fields = {"TEST_S3FS_CS": STACKS}
         fields.update({name: ("shanghai",) for name in
@@ -237,19 +268,46 @@ class CSS3CoverageTest(unittest.TestCase):
                 self.assertEqual(args[-2], "^(TestObjectStorages|TestS3FSFromSpecs|TestQCloudSDK)$")
                 self.assertFalse(any(arg.startswith("-cover") for arg in args))
 
+    def test_coverage_checks_required_artifact_ids_before_downloading(self):
+        source = (DIRECTORY / "coverage-merge.yaml").read_text()
+        validate = step_script("coverage_inputs", source)
+        cases = (
+            ("older caller", "", "", "true", ""),
+            ("legacy UT", '["10","20","30"]', "", "true", "10,20,30"),
+            ("native UT", '["10","20",""]', '["40","50"]', "true", "10,20"),
+            ("native UT without IDs", "", '["40","50"]', "true", None),
+            ("missing legacy UT", '["10","20",""]', "", "true", None),
+            ("missing BVT", '["10","",""]', '["40","50"]', "true", None),
+            ("duplicate IDs", '["10","10",""]', '["40","50"]', "true", None),
+            ("unsuccessful producer", '["10","20","30"]', "", "false", None),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "outputs"
+            summary = Path(tmp) / "summary"
+            for name, ids, workers, ready, expected in cases:
+                with self.subTest(name=name):
+                    output.write_text("")
+                    result = subprocess.run(
+                        ["bash", "-c", validate],
+                        env=dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary),
+                                 COVERAGE_ARTIFACT_IDS=ids, UT_GROUP_RUNS=workers, PREREQUISITES_READY=ready),
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode == 0, expected is not None, result.stdout + result.stderr)
+                    self.assertEqual(output.read_text(), f"artifact_ids={expected}\n" if expected else "")
+
     def test_coverage_merge_uses_both_group_profiles(self):
-        step = ENTRY.split("    - name: Validate complete package evidence and merge profiles\n", 1)[1]
-        step = step.split("\n    - ", 1)[0]
-        merge = textwrap.dedent(step.split("      run: |\n", 1)[1])
+        merge = step_script("native_ut", (DIRECTORY / "coverage-merge.yaml").read_text())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "scripts").symlink_to(DIRECTORY.parents[1] / "scripts", target_is_directory=True)
-            env = dict(os.environ, RUNNER_TEMP=tmp, EXPECTED_HEAD_SHA="a"*40, COVERAGE_DIR=str(root/"coverage"))
+            (root / "CI").symlink_to(DIRECTORY.parents[1], target_is_directory=True)
+            env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_WORKSPACE=tmp,
+                       EXPECTED_HEAD_SHA="a"*40, GENERATION="123-1")
             groups = [["pkg/a"], ["pkg/b"]]
             for i in (0, 1):
-                profile = root / "coverage/profiles" / str(i) / "ut-coverage.out"
+                profile = root / "coverage-workers/profiles" / str(i) / "ut-coverage.out"
                 profile.parent.mkdir(parents=True)
-                evidence = root / "coverage/groups" / str(i)
+                evidence = root / "coverage-workers/groups" / str(i)
                 evidence.mkdir(parents=True)
                 plan = dict(groups=groups, selected_group=i, scope_sha256="plan", scope_count=2)
                 result = dict(schema=1, source_sha=env["EXPECTED_HEAD_SHA"], producer_status="passed",
@@ -261,11 +319,18 @@ class CSS3CoverageTest(unittest.TestCase):
                 (evidence / "coverage-group-plan.json").write_text(json.dumps(plan))
                 (evidence / "ut-coverage-skip-manifest.json").write_text(json.dumps(result))
                 profile.write_text(f"mode: set\na:1.1,1.2 1 {i}\nb:2.1,2.2 1 {1-i}\ngroup{i}:1.1,1.2 1 0\n")
+            attempt = 0
+
             def collect():
-                return subprocess.run(["bash", "-c", merge], cwd=tmp, capture_output=True, env=env)
+                nonlocal attempt
+                attempt += 1
+                return subprocess.run(["bash", "-c", merge], cwd=tmp, capture_output=True,
+                                      env=dict(env, GITHUB_RUN_ATTEMPT=str(attempt)))
+
             success = collect()
             self.assertEqual(success.returncode, 0, success.stderr)
-            self.assertEqual((root / "ut-coverage.out").read_text(),
+            merged = root / "coverage-artifacts/ut-coverage-generation-123-1-attempt-1/ut-coverage.out"
+            self.assertEqual(merged.read_text(),
                              "mode: set\na:1.1,1.2 1 1\nb:2.1,2.2 1 1\ngroup0:1.1,1.2 1 0\ngroup1:1.1,1.2 1 0\n")
             manifest = json.loads((root / "combined-skip-manifest.json").read_text())
             self.assertEqual(manifest["started_packages"], sum(groups, []))
@@ -285,7 +350,7 @@ class CSS3CoverageTest(unittest.TestCase):
             env["EXPECTED_HEAD_SHA"] = "a"*40
             profile.unlink()
             self.assertNotEqual(collect().returncode, 0)
-            profile.symlink_to(root / "coverage/profiles/0/ut-coverage.out")
+            profile.symlink_to(root / "coverage-workers/profiles/0/ut-coverage.out")
             self.assertNotEqual(collect().returncode, 0)
             profile.unlink()
             for corrupt in ("mode: atomic\n", "mode: set\n", "mode: set\na 1 2\n", "mode: set\na 1 0",

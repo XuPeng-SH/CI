@@ -20,6 +20,8 @@ on:
       - 'actions/upload-artifact-with-retry/state-machine.schema.json'
       - 'scripts/select_coverage_artifacts.py'
       - 'scripts/test_select_coverage_artifacts.py'
+      - 'scripts/prepare_coverage_diff.sh'
+      - 'scripts/test_prepare_coverage_diff.py'
       - 'scripts/test_coverage_native_runtime.py'
       - 'scripts/test_cs_s3_coverage.py'
       - 'scripts/coverage_cs_build_tools.sh'
@@ -118,6 +120,8 @@ jobs:
             scripts/compact_coverage_profile_test.go
       - name: Test coverage artifact generation selection
         run: python3 scripts/test_select_coverage_artifacts.py -v
+      - name: Test exact Git diff preparation
+        run: python3 -m unittest scripts.test_prepare_coverage_diff -v
       - name: Test coverage native runtime paths
         run: python3 scripts/test_coverage_native_runtime.py -v
       - name: Test Coverage worker placement and PR admission

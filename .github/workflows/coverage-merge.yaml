@@ -13,11 +13,21 @@ on:
         required: false
         type: string
         default: ""
-      ci_ref:
-        description: "CI ref containing the coverage parser"
+      ut_group_runs:
+        description: "Selected native UT worker run IDs in group order"
         required: false
         type: string
-        default: "main"
+        default: ""
+      coverage_artifact_ids:
+        description: "JSON array of Compose, Pessimistic and single-UT artifact IDs, with empty UT for native workers"
+        required: false
+        type: string
+        default: ""
+      ci_ref:
+        description: "Override the workflow revision used to load trusted coverage helpers"
+        required: false
+        type: string
+        default: ""
     secrets:
       TOKEN_ACTION:
         description: "Token for checkout and pull-request metadata"
@@ -30,10 +40,14 @@ jobs:
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-22.04' }}
     timeout-minutes: 20
     steps:
-      - name: Verify coverage prerequisites
+      - id: coverage_inputs
+        name: Verify coverage prerequisites and artifact IDs
         env:
           PREREQUISITES_READY: ${{ inputs.prerequisites_ready }}
+          COVERAGE_ARTIFACT_IDS: ${{ inputs.coverage_artifact_ids }}
+          UT_GROUP_RUNS: ${{ inputs.ut_group_runs }}
         run: |
+          set -euo pipefail
           if [ "${PREREQUISITES_READY}" != 'true' ]; then
             message='coverage merge blocked: a required producer did not publish a complete coverage profile; no coverage verdict was calculated'
             echo "::error::${message}"
@@ -45,19 +59,35 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+          # Older callers on the shared workflow still publish three profiles in this run.
+          if [[ -z "$COVERAGE_ARTIFACT_IDS" && -z "$UT_GROUP_RUNS" ]]; then
+            exit 0
+          fi
+          if ! selected=$(jq -er --arg native "$UT_GROUP_RUNS" '
+            select(type == "array" and length == 3)
+            | if $native == "" then . else select(.[2] == "") | .[:2] end
+            | select((unique | length) == length and all(.[]; type == "string" and test("^[1-9][0-9]*$")))
+            | join(",")
+            ' <<< "$COVERAGE_ARTIFACT_IDS"); then
+            echo '::error::Missing or invalid coverage artifact IDs from the required producers'
+            exit 1
+          fi
+          echo "artifact_ids=$selected" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          token: ${{ secrets.TOKEN_ACTION }}
+          token: ${{ secrets.TOKEN_ACTION || github.token }}
+          persist-credentials: false
           fetch-depth: "1"
           path: ./matrixone
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.event.pull_request.head.sha }}
-      - name: Checkout coverage parser
-        uses: actions/checkout@v6
+      - name: Checkout trusted coverage helpers
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          token: ${{ secrets.TOKEN_ACTION }}
+          token: ${{ secrets.TOKEN_ACTION || github.token }}
           repository: matrixorigin/CI
-          ref: ${{ inputs.ci_ref }}
+          ref: ${{ inputs.ci_ref || job.workflow_sha }}
+          persist-credentials: false
           fetch-depth: "1"
           path: ./CI
       - name: Set up Go
@@ -65,45 +95,90 @@ jobs:
         with:
           setup-java: false
           go-version-file: "${{ github.workspace }}/matrixone/go.mod"
-      - name: Generate diff.patch
+      - name: Generate diff from the tested Git commits
+        timeout-minutes: 5
         env:
-          GH_TOKEN: ${{ secrets.TOKEN_ACTION }}
-          IS_PUB_REPO: ${{ vars.IS_PUB_REPO }}
-          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ secrets.TOKEN_ACTION || github.token }}
+          PR_REPOSITORY: ${{ github.event.pull_request.base.repo.full_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE/matrixone"
-          pr_repo='${{ github.event.pull_request.base.repo.full_name }}'
-          pr_number='${{ github.event.pull_request.number }}'
-          current_head_sha=$(curl -fsSL --retry 5 --retry-delay 3 \
-            -H 'Accept: application/vnd.github+json' \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H 'X-GitHub-Api-Version: 2022-11-28' \
-            "https://api.github.com/repos/${pr_repo}/pulls/${pr_number}" \
-            | jq -r '.head.sha')
-          if [ "${current_head_sha}" != "${EXPECTED_HEAD_SHA}" ]; then
-            echo "::error::PR head moved from ${EXPECTED_HEAD_SHA} to ${current_head_sha}; refusing to merge coverage against a different diff"
-            exit 1
-          fi
-          if [ -n "${IS_PUB_REPO:-}" ] && [ "${IS_PUB_REPO}" != "0" ] && [ "${IS_PUB_REPO}" != "false" ]; then
-            curl -fL --retry 5 --retry-delay 3 "https://github.com/${pr_repo}/pull/${pr_number}.diff" -o diff.patch
-          else
-            curl -fL --retry 5 --retry-delay 3 \
-              -H 'Accept: application/vnd.github.v3.diff' \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              "https://api.github.com/repos/${pr_repo}/pulls/${pr_number}" -o diff.patch
-          fi
+          bash "$GITHUB_WORKSPACE/CI/scripts/prepare_coverage_diff.sh" \
+            "$GITHUB_WORKSPACE/matrixone" "$RUNNER_TEMP/coverage-diff.patch"
       - name: Download test coverage artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          # A full rerun rotates the shared generation. Filter out artifacts
-          # left by previous attempts while retaining successful producers
-          # from an earlier attempt during "Re-run failed jobs".
-          pattern: ${{ inputs.expected_bvt_generation != '' && format('*coverage*generation-{0}-*', inputs.expected_bvt_generation) || '*coverage*' }}
+          # Successful producers keep their outputs on a failed-only rerun.
+          artifact-ids: ${{ steps.coverage_inputs.outputs.artifact_ids }}
+          pattern: ${{ inputs.coverage_artifact_ids == '' && (inputs.expected_bvt_generation != '' && format('*coverage*generation-{0}-*', inputs.expected_bvt_generation) || '*coverage*') || '' }}
           # Keep attempts isolated. Concurrent extraction into one directory
           # makes same-name profiles overwrite each other nondeterministically.
           merge-multiple: false
           path: ${{ runner.temp }}/coverage-artifacts
+      - name: Verify selected native UT workers
+        if: inputs.ut_group_runs != ''
+        id: ut_workers
+        env:
+          UT_GROUP_RUNS: ${{ inputs.ut_group_runs }}
+          GENERATION: ${{ inputs.expected_bvt_generation }}
+        run: |
+          set -euo pipefail
+          [[ "$GENERATION" =~ ^[0-9]+-[1-9][0-9]*$ ]] || { echo '::error::Missing Coverage generation'; exit 1; }
+          verified=$(jq -ce '
+            select(type == "array" and length == 2 and .[0] != .[1]
+              and all(.[]; type == "string" and test("^[1-9][0-9]*$")))
+            ' <<< "$UT_GROUP_RUNS")
+          echo "group0=$(jq -r '.[0]' <<< "$verified")" >> "$GITHUB_OUTPUT"
+          echo "group1=$(jq -r '.[1]' <<< "$verified")" >> "$GITHUB_OUTPUT"
+      - name: Download native UT group 0 evidence
+        if: inputs.ut_group_runs != ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.ut_workers.outputs.group0 }}
+          name: ut-coverage-skips-group-0-${{ steps.ut_workers.outputs.group0 }}-1
+          path: ${{ runner.temp }}/coverage-workers/groups/0
+      - name: Download native UT group 0 profile
+        if: inputs.ut_group_runs != ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.ut_workers.outputs.group0 }}
+          name: ut-coverage-group-0-generation-${{ steps.ut_workers.outputs.group0 }}-1
+          path: ${{ runner.temp }}/coverage-workers/profiles/0
+      - name: Download native UT group 1 evidence
+        if: inputs.ut_group_runs != ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.ut_workers.outputs.group1 }}
+          name: ut-coverage-skips-group-1-${{ steps.ut_workers.outputs.group1 }}-1
+          path: ${{ runner.temp }}/coverage-workers/groups/1
+      - name: Download native UT group 1 profile
+        if: inputs.ut_group_runs != ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.ut_workers.outputs.group1 }}
+          name: ut-coverage-group-1-generation-${{ steps.ut_workers.outputs.group1 }}-1
+          path: ${{ runner.temp }}/coverage-workers/profiles/1
+      - id: native_ut
+        name: Validate and merge both native UT groups
+        if: inputs.ut_group_runs != ''
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GENERATION: ${{ inputs.expected_bvt_generation }}
+        run: |
+          set -euo pipefail
+          # Use the same producer layout as a published UT artifact, within this job.
+          # The artifact selector below then applies the same generation checks to UT and BVT.
+          directory="$RUNNER_TEMP/coverage-artifacts/ut-coverage-generation-$GENERATION-attempt-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$RUNNER_TEMP/coverage-artifacts"
+          mkdir "$directory"
+          python3 "$GITHUB_WORKSPACE/CI/scripts/coverage_two_groups_merge.py" \
+            "$RUNNER_TEMP/coverage-workers" "$directory/ut-coverage.out" \
+            "$RUNNER_TEMP/combined-skip-manifest.json" --expected-sha "$EXPECTED_HEAD_SHA"
       - name: Select latest coverage producer attempts
         env:
           EXPECTED_BVT_GENERATION: ${{ inputs.expected_bvt_generation }}
@@ -186,7 +261,7 @@ jobs:
           set +e
           python CI/scripts/parse_coverage.py \
             -coverage_files "${coverage_files[@]}" \
-            -diff_path "$GITHUB_WORKSPACE/matrixone/diff.patch" \
+            -diff_path "$RUNNER_TEMP/coverage-diff.patch" \
             -minimal_coverage 0.75 \
             -summary_path "$GITHUB_WORKSPACE/coverage-summary.json" \
             2>&1 | tee "${RUNNER_TEMP}/coverage-parser.log"
@@ -214,6 +289,8 @@ jobs:
           exit "${parser_status}"
       - name: Summarize coverage merge result
         if: ${{ always() && !cancelled() }}
+        env:
+          UT_GROUP_RUNS: ${{ inputs.ut_group_runs }}
         run: |
           set -euo pipefail
           echo '### Coverage merge result' >> "$GITHUB_STEP_SUMMARY"
@@ -288,7 +365,11 @@ jobs:
           elif [ "${merge_outcome}" = 'failure' ]; then
             echo '- Diagnostics artifact (best-effort): `coverage-merge-debug-attempt-${{ github.run_attempt }}` contains the input inventory and PR diff when publication succeeds; any merged outputs are prepared for publication as `final-result-files`.' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "- Result not prepared because the merge step was \`${merge_outcome}\`. See the first failed prerequisite or artifact-selection step." >> "$GITHUB_STEP_SUMMARY"
+            echo "- Result not prepared because the merge step was \`${merge_outcome}\`. See the first failed step." >> "$GITHUB_STEP_SUMMARY"
+            if [[ -n "$UT_GROUP_RUNS" ]]; then
+              echo '- If a native UT archive expired or was deleted, rerun `Matrixone UT Coverage execution / Route Coverage group N / GROUPN` for the affected group (0 or 1) in this parent workflow. The selector dispatches a replacement worker.' >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo '- If a BVT or single-UT archive expired or was deleted, rerun its producer job in this parent workflow. You can also rerun all jobs in the parent workflow to regenerate the required archives.' >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Upload coverage result
         id: upload_coverage_result
@@ -320,6 +401,16 @@ jobs:
           else
             echo '- Artifact publication: failed after 3 attempts; see `Upload coverage result` for the underlying upload errors.' >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Publish combined native UT skip evidence
+        if: ${{ !cancelled() && steps.native_ut.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v7
+        with:
+          name: ut-coverage-combined-skips-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/combined-skip-manifest.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload coverage merge diagnostics
         if: ${{ failure() && !cancelled() }}
         continue-on-error: true
@@ -331,7 +422,7 @@ jobs:
             ${{ runner.temp }}/coverage-parser.log
             ${{ runner.temp }}/bvt-group-manifests.json
             ${{ runner.temp }}/coverage-selected-artifacts.json
-            ${{ github.workspace }}/matrixone/diff.patch
+            ${{ runner.temp }}/coverage-diff.patch
             ${{ github.workspace }}/coverage-summary.json
           if-no-files-found: warn
           retention-days: 1

@@ -48,7 +48,6 @@ diff --git a/pkg/sql/parser.go b/pkg/sql/parser.go
         assert 11 in lines  # 第一个新增行
         assert 12 in lines  # 第二个新增行
 
-    @pytest.mark.xfail(reason="BUG: 正则无法匹配 @@ -0,0 +1 @@ 格式（缺少逗号）")
     def test_single_line_hunk_no_comma(self, tmp_path):
         """问题场景: @@ -0,0 +1 @@ 格式（新文件单行）"""
         diff_content = """\
@@ -69,7 +68,6 @@ new file mode 100644
         assert "pkg/newpkg/new.go" in result, "单行 hunk 格式未被正确解析"
         assert len(result["pkg/newpkg/new.go"]) == 1
 
-    @pytest.mark.xfail(reason="BUG: 正则无法匹配 @@ -5 +5 @@ 格式（两边都无逗号）")
     def test_single_line_change(self, tmp_path):
         """问题场景: @@ -5 +5 @@ 格式（单行修改）"""
         diff_content = """\

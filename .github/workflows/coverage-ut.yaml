@@ -24,10 +24,18 @@ on:
       coverage_status:
         description: "Terminal UT coverage producer status"
         value: >-
-          ${{ jobs.merge-coverage-groups.result == 'success' && 'passed' ||
+          ${{ jobs.recoverable-coverage.result == 'success' && 'passed' ||
               ((jobs.check_coverage_eligibility.outputs.allowed == 'true' && jobs.check_coverage_eligibility.result == 'failure') ||
-               jobs.recoverable-coverage.result == 'failure' || jobs.merge-coverage-groups.result == 'failure') && 'failed' ||
+               jobs.recoverable-coverage.result == 'failure') && 'failed' ||
               jobs.legacy.outputs.coverage_status }}
+      coverage_artifact_id:
+        description: "Single UT coverage artifact on the legacy route"
+        value: ${{ jobs.legacy.outputs.coverage_artifact_id }}
+      ut_group_runs:
+        description: "Selected native UT workers in group order; empty for legacy Coverage"
+        value: >-
+          ${{ jobs.check_coverage_eligibility.outputs.allowed == 'true' &&
+              format('["{0}","{1}"]', jobs.recoverable-coverage.outputs.group0_child, jobs.recoverable-coverage.outputs.group1_child) || '' }}
     secrets:
       CS_COVERAGE_CAPACITY_READ: {required: false}
       CS_COVERAGE_CAPACITY_KUBECONFIG_JED: {required: false}
@@ -174,79 +182,3 @@ jobs:
       runner_label: ${{ fromJSON(needs.check_coverage_eligibility.outputs.runner_labels)[matrix.group] }}
       captured_at: ${{ needs.check_coverage_eligibility.outputs.captured_at }}
     secrets: inherit
-  merge-coverage-groups:
-    needs: [check_coverage_eligibility, recoverable-coverage]
-    if: needs.recoverable-coverage.result == 'success'
-    permissions:
-      contents: read
-      actions: read
-    runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
-    timeout-minutes: 30
-    steps:
-    - name: Verify the selected worker IDs
-      id: workers
-      env:
-        GROUP0: ${{ needs.recoverable-coverage.outputs.group0_child }}
-        GROUP1: ${{ needs.recoverable-coverage.outputs.group1_child }}
-      run: |
-        if [[ ! "$GROUP0" =~ ^[1-9][0-9]*$ || ! "$GROUP1" =~ ^[1-9][0-9]*$ || "$GROUP0" == "$GROUP1" ]]; then
-          echo "::error::Coverage requires two distinct worker IDs (group 0=$GROUP0, group 1=$GROUP1)"
-          exit 1
-        fi
-        directory=$(mktemp -d "$RUNNER_TEMP/ut-coverage.XXXXXX")
-        echo "directory=$directory" >> "$GITHUB_OUTPUT"
-    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-      with:
-        repository: matrixorigin/CI
-        ref: ${{ job.workflow_sha }}
-        persist-credentials: false
-        sparse-checkout: scripts/coverage_two_groups_merge.py
-        sparse-checkout-cone-mode: false
-    - name: Download group 0 evidence
-      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ needs.recoverable-coverage.outputs.group0_child }}
-        name: ut-coverage-skips-group-0-${{ needs.recoverable-coverage.outputs.group0_child }}-1
-        path: ${{ steps.workers.outputs.directory }}/groups/0
-    - name: Download group 0 profile
-      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ needs.recoverable-coverage.outputs.group0_child }}
-        name: ut-coverage-group-0-generation-${{ needs.recoverable-coverage.outputs.group0_child }}-1
-        path: ${{ steps.workers.outputs.directory }}/profiles/0
-    - name: Download group 1 evidence
-      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ needs.recoverable-coverage.outputs.group1_child }}
-        name: ut-coverage-skips-group-1-${{ needs.recoverable-coverage.outputs.group1_child }}-1
-        path: ${{ steps.workers.outputs.directory }}/groups/1
-    - name: Download group 1 profile
-      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ needs.recoverable-coverage.outputs.group1_child }}
-        name: ut-coverage-group-1-generation-${{ needs.recoverable-coverage.outputs.group1_child }}-1
-        path: ${{ steps.workers.outputs.directory }}/profiles/1
-    - name: Validate complete package evidence and merge profiles
-      env:
-        EXPECTED_HEAD_SHA: ${{ needs.check_coverage_eligibility.outputs.head_sha }}
-        COVERAGE_DIR: ${{ steps.workers.outputs.directory }}
-      run: |
-        python3 scripts/coverage_two_groups_merge.py "$COVERAGE_DIR" "$RUNNER_TEMP/ut-coverage.out" combined-skip-manifest.json --expected-sha "$EXPECTED_HEAD_SHA"
-    - name: Upload combined UT coverage for existing consumer
-      uses: matrixorigin/CI/actions/upload-artifact-with-retry@main
-      with:
-        name: ut-coverage-generation-${{ inputs.bvt_generation || format('{0}-{1}', github.run_id, github.run_attempt) }}-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/ut-coverage.out
-        if-no-files-found: error
-        retention-days: 7
-    - name: Upload combined skip evidence
-      uses: actions/upload-artifact@v7
-      with:
-        name: ut-coverage-combined-skips-${{ github.run_id }}-${{ github.run_attempt }}
-        path: combined-skip-manifest.json
-        if-no-files-found: error
-        retention-days: 7

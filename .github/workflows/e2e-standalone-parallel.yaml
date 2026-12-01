@@ -18,6 +18,10 @@ on:
         required: false
         type: string
         default: ""
+    outputs:
+      coverage_artifact_id:
+        description: "Artifact published by the Pessimistic coverage producer"
+        value: ${{ jobs.pessimistic-bvt-linux-x86.outputs.coverage_artifact_id }}
     secrets:
       TOKEN_ACTION:
         description: "Token for checkout (e.g. pull from fork/private)"
@@ -259,6 +263,8 @@ jobs:
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-22.04' }}
     name: multi CN e2e BVT Test on Linux/x64(COMPOSE, PESSIMISTIC)
     timeout-minutes: 75
+    outputs:
+      coverage_artifact_id: ${{ steps.upload_coverage.outputs['artifact-id'] }}
     env:
       mo_reuse_enable_checker: true
     steps:
@@ -547,7 +553,8 @@ jobs:
             echo '::warning::Compose + Pessimistic BVT coverage unavailable because BVT did not finish successfully'
           fi
 
-      - name: Upload Compose + Pessimistic BVT coverage
+      - id: upload_coverage
+        name: Upload Compose + Pessimistic BVT coverage
         if: ${{ always() && !cancelled() }}
         uses: matrixorigin/CI/actions/upload-artifact-with-retry@main
         with:
