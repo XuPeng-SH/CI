@@ -1,0 +1,54 @@
+name: Prepare CS Coverage Go module proxy
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: github.repository == 'matrixorigin/CI' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/matrixone
+          ref: refs/heads/main
+          path: matrixone-main
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/matrixone
+          ref: refs/heads/4.2-dev
+          path: matrixone-4.2-dev
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: matrixone-main/go.mod
+          cache: false
+      - name: Export verified Go module downloads
+        id: proxy
+        env:
+          GOPROXY: https://proxy.golang.org|https://goproxy.cn|direct
+        run: |
+          set -euo pipefail
+          for source in matrixone-main matrixone-4.2-dev; do
+            printf '%s %s\n' "$source" "$(git -C "$source" rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          bash scripts/warm_coverage_go_proxy.sh "$RUNNER_TEMP/go-module-proxy" matrixone-main matrixone-4.2-dev
+          archive="$RUNNER_TEMP/go-module-proxy.tar"
+          tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode='a=rX,u+w' \
+            -C "$RUNNER_TEMP" -cf "$archive" go-module-proxy
+          checksum=$(sha256sum "$archive")
+          printf 'sha256=%s\n' "${checksum%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: coverage-go-module-proxy-${{ steps.proxy.outputs.sha256 }}
+          path: ${{ runner.temp }}/go-module-proxy.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14

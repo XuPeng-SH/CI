@@ -122,6 +122,37 @@ class CSS3CoverageTest(unittest.TestCase):
                         self.assertIn(f"ci-ut/123-{attempt}", summary.read_text())
                         self.assertNotIn(config, summary.read_text() + result.stdout + result.stderr)
 
+    def test_cs_module_proxy_uses_only_the_published_generation(self):
+        script = step_script("coverage_ut").split('coverage_profile="', 1)[0]
+        script = script.replace("module_proxy=/ci-cache/go-module-proxy", 'module_proxy="$MODULE_PROXY_FIXTURE"')
+        generation = "a" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proxy = root / "proxy"
+            (proxy / ".pending").mkdir(parents=True)
+            (proxy / ("b" * 64)).mkdir()
+            snapshot = proxy / generation
+            snapshot.mkdir()
+            (snapshot / ".readers.lock").touch()
+            env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=directory, GITHUB_WORKSPACE=directory,
+                       GITHUB_STEP_SUMMARY=str(root / "summary"), GITHUB_RUN_ID="123",
+                       GITHUB_RUN_ATTEMPT="1", CS_CACHE_ENV="ruh", COVERAGE_SITE="ruh",
+                       TEST_S3FS_CS="opaque-test-value", COVERAGE_GROUP="1", MODULE_PROXY_FIXTURE=str(proxy),
+                       GOPROXY="https://example.com/proxy")
+            manifest = proxy / "active.json"
+            for active in (None, "../.pending", "b" * 64, generation):
+                with self.subTest(active=active):
+                    manifest.write_text(json.dumps({"active": active, "previous": None}))
+                    result = subprocess.run(
+                        ["bash", "-c", script + '''
+if [[ "$GOPROXY" == file://* ]] && flock -xn "$lease" true; then exit 1; fi
+printf "%s\\n" "$GOPROXY"
+'''],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    prefix = f"file://{proxy}/{generation}|" if active == generation else ""
+                    self.assertEqual(result.stdout.splitlines()[-1], prefix + env["GOPROXY"])
+
     def test_oss_cos_workflow_is_manual_and_uses_the_release_branch(self):
         self.assertIn("github.event_name == 'workflow_dispatch'", OSS_COS)
         self.assertIn("/oss-cos-check.yaml@refs/heads/main", OSS_COS)

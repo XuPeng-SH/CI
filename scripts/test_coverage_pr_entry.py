@@ -15,6 +15,7 @@ from unittest import mock
 from scripts.coverage_pr_entry import (
     ENTRY, PROJECT, RELEASE_BASE, RELEASE_ENTRY, main, matches_target_fixture, route,
 )
+from scripts.test_cs_s3_coverage import step_script
 
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY_HELPER_SHA = "96874e708fa46db2af5a6f833b64bbd448b2d4d8"
@@ -421,41 +422,66 @@ class EntryTest(unittest.TestCase):
 
     def test_cs_go_selection_uses_the_reviewed_cache_only_for_matching_source(self):
         worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
-        check = "    - name: Check the restored Go version against go.mod\n"
+        select = "    - id: go_toolchain\n"
+        restore = "    - name: Restore verified persistent tools from read-only node PVC (no network)\n"
         setup = "    - name: Set up the Go version declared by the source\n"
         export = "    - name: Export the selected Go root for the build and cache\n"
-        gate = "if: steps.reader.outputs.site != 'shanghai' && steps.go_toolchain.outputs.matches != 'true'"
-        comparison = worker.split(check, 1)[1].split(setup, 1)[0]
+        self.assertLess(worker.index(select), worker.index(restore))
+        restore_step = worker.split(restore, 1)[1].split(setup, 1)[0]
+        self.assertIn("if: steps.go_toolchain.outputs.source == 'node'", restore_step)
         installer = worker.split(setup, 1)[1].split(export, 1)[0]
         exporter = worker.split(export, 1)[1].split("    - ", 1)[0]
-        self.assertIn(gate, installer)
+        self.assertIn("if: steps.reader.outputs.site != 'shanghai'", worker.split(select, 1)[1].split(restore, 1)[0])
+        self.assertIn("if: steps.go_toolchain.outputs.source == 'setup-go'", installer)
         self.assertIn("go-version-file: go.mod", installer)
         self.assertIn("GOROOT: ''", installer)
-        self.assertIn(gate, exporter)
+        self.assertIn("if: steps.setup_go.outcome == 'success'", exporter)
         self.assertLess(worker.index(export), worker.index("    - id: node_cache\n"))
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            go = root/"go"
+            lock = root/".ci-workflow/config/node-toolchain-lock.json"
+            lock.parent.mkdir(parents=True)
+            lock.write_text(json.dumps({"versions": {"go": "1.27.1"}}))
+            baked = root/"image/go1.26.4"
+            go = baked/"bin/go"
+            go.parent.mkdir(parents=True)
             go.write_text(
                 "#!/bin/bash\nset -eu\n"
                 "test \"$GOTOOLCHAIN\" = local\n"
-                "case \"$2\" in\n"
-                "  GOVERSION) echo go1.27.1 ;;\n"
-                "  GOROOT) test -z \"${GOROOT+x}\"; echo /official/go ;;\n"
-                "  *) exit 1 ;;\n"
-                "esac\n"
+                "test -z \"${GOROOT+x}\"\n"
+                "test \"$*\" = 'env GOVERSION'\n"
+                "test -n \"$IMAGE_GO_VERSION\"\n"
+                "printf '%s\\n' \"$IMAGE_GO_VERSION\"\n"
             )
             go.chmod(0o755)
-            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
-                       GITHUB_OUTPUT=str(root/"outputs"), GITHUB_ENV=str(root/"env"), GOROOT="/pvc/go")
-            for version, expected in (("1.27.1", "matches=true\n"), ("1.26.4", "")):
-                with self.subTest(version=version):
+            env = dict(os.environ, GITHUB_OUTPUT=str(root/"outputs"), GITHUB_ENV=str(root/"env"),
+                       GITHUB_PATH=str(root/"path"), GOROOT="/pvc/go")
+            for version, image, image_version, source in (
+                ("1.27.1", True, "go1.26.4", "node"),
+                ("1.26.4", True, "go1.26.4", "image"),
+                ("1.26.4", False, "", "setup-go"),
+                ("1.26.4", True, "go1.27.1", "setup-go"),
+                ("1.26.4", True, "", "setup-go"),
+                ("1.26.5", True, "go1.26.4", "setup-go"),
+            ):
+                with self.subTest(version=version, image=image, image_version=image_version):
                     (root/"go.mod").write_text(f"module example.com/test\n\ngo {version}\n")
-                    (root/"outputs").write_text("")
-                    subprocess.run(["bash", "-c", textwrap.dedent(comparison.split("run: |\n", 1)[1])],
-                                   cwd=root, env=env, check=True)
-                    self.assertEqual((root/"outputs").read_text(), expected)
+                    for output in ("env", "path", "outputs"):
+                        (root/output).write_text("")
+                    subprocess.run(
+                        ["bash", "-c", step_script("go_toolchain")], cwd=root, check=True,
+                        env=dict(env, CS_COVERAGE_GO_CACHE=str(baked.parent) if image else "",
+                                 IMAGE_GO_VERSION=image_version), capture_output=True,
+                    )
+                    self.assertEqual((root/"outputs").read_text(), f"source={source}\n")
+                    selected = source == "image"
+                    self.assertEqual((root/"env").read_text(), f"GOROOT={baked}\n" if selected else "")
+                    self.assertEqual((root/"path").read_text(), f"{baked}/bin\n" if selected else "")
+            go = root/"go"
+            go.write_text("#!/bin/bash\nset -eu\ntest -z \"${GOROOT+x}\"\necho /official/go\n")
+            go.chmod(0o755)
+            env["PATH"] = f"{root}:{os.environ['PATH']}"
             subprocess.run(["bash", "-c", textwrap.dedent(exporter.split("run: |\n", 1)[1])],
                            cwd=root, env=env, check=True)
             self.assertEqual((root/"env").read_text(), "GOROOT=/official/go\n")

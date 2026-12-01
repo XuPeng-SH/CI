@@ -139,26 +139,37 @@ jobs:
       with:
         setup-java: false
         go-version-file: ${{ github.workspace }}/go.mod
-    - name: Restore verified persistent tools from read-only node PVC (no network)
-      id: persistent_toolchain
-      if: steps.reader.outputs.site != 'shanghai'
-      timeout-minutes: 5
-      run: |
-        set -euo pipefail
-        python3 .ci-workflow/scripts/node_cache_toolchain_store.py --catalog .ci-workflow/config/node-compile-cache-catalog.json --lock .ci-workflow/config/node-toolchain-lock.json --destination "$RUNNER_TEMP/node-toolchain-install" --report "$RUNNER_TEMP/persistent-toolchain.json"
-    - name: Check the restored Go version against go.mod
-      id: go_toolchain
+    - id: go_toolchain
+      name: Select the source Go toolchain
       if: steps.reader.outputs.site != 'shanghai'
       run: |
         set -euo pipefail
         required=$(awk '$1 == "go" { print $2; exit }' go.mod)
         test -n "$required"
-        installed=$(GOTOOLCHAIN=local go env GOVERSION)
-        if [[ "$installed" == "go$required" ]]; then
-          echo 'matches=true' >> "$GITHUB_OUTPUT"
+        bundled=$(jq -er '.versions.go | strings | select(length > 0)' .ci-workflow/config/node-toolchain-lock.json)
+        baked="${CS_COVERAGE_GO_CACHE:-}/go$required"
+        if [[ "$required" == "$bundled" ]]; then
+          echo 'source=node' >> "$GITHUB_OUTPUT"
+        elif [[ -n "${CS_COVERAGE_GO_CACHE:-}" && "$required" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -x "$baked/bin/go" ]] &&
+          version=$(env -u GOROOT GOTOOLCHAIN=local "$baked/bin/go" env GOVERSION) &&
+          [[ "$version" == "go$required" ]]; then
+          printf '%s\n' "$baked/bin" >> "$GITHUB_PATH"
+          printf 'GOROOT=%s\n' "$baked" >> "$GITHUB_ENV"
+          echo 'source=image' >> "$GITHUB_OUTPUT"
+          echo "Using Go $required from the CS Coverage runner image."
+        else
+          echo 'source=setup-go' >> "$GITHUB_OUTPUT"
         fi
+    - name: Restore verified persistent tools from read-only node PVC (no network)
+      id: persistent_toolchain
+      if: steps.go_toolchain.outputs.source == 'node'
+      timeout-minutes: 5
+      run: |
+        set -euo pipefail
+        python3 .ci-workflow/scripts/node_cache_toolchain_store.py --catalog .ci-workflow/config/node-compile-cache-catalog.json --lock .ci-workflow/config/node-toolchain-lock.json --destination "$RUNNER_TEMP/node-toolchain-install" --report "$RUNNER_TEMP/persistent-toolchain.json"
     - name: Set up the Go version declared by the source
-      if: steps.reader.outputs.site != 'shanghai' && steps.go_toolchain.outputs.matches != 'true'
+      id: setup_go
+      if: steps.go_toolchain.outputs.source == 'setup-go'
       uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       timeout-minutes: 5
       env:
@@ -168,10 +179,9 @@ jobs:
         go-version-file: go.mod
         cache: false
     - name: Export the selected Go root for the build and cache
-      if: steps.reader.outputs.site != 'shanghai' && steps.go_toolchain.outputs.matches != 'true'
+      if: steps.setup_go.outcome == 'success'
       run: |
         set -euo pipefail
-        # setup-go adds its bin to PATH. Infer its root without the PVC Go's GOROOT.
         selected=$(env -u GOROOT GOTOOLCHAIN=local go env GOROOT)
         printf 'GOROOT=%s\n' "$selected" >> "$GITHUB_ENV"
     - id: python_udf_image_cache
@@ -285,6 +295,22 @@ jobs:
         else
           test "${CS_CACHE_ENV:-}" = "$COVERAGE_SITE"
           test -n "${TEST_S3FS_CS:-}" || { echo '::error::Missing local S3 configuration for the selected CS runner.'; exit 1; }
+          module_proxy=/ci-cache/go-module-proxy
+          # Keep the shared lock on the inherited descriptor until this step
+          # and its readers exit. A concurrent retirement may win the first lookup.
+          for attempt in 1 2; do
+            [[ -f "$module_proxy/active.json" ]] || break
+            generation=$(jq -er '.active | strings | select(test("^[0-9a-f]{64}$"))' "$module_proxy/active.json" 2>/dev/null) || break
+            lease="$module_proxy/$generation/.readers.lock"
+            if { exec {module_proxy_fd}<"$lease"; } 2>/dev/null; then
+              if flock -sn "$module_proxy_fd" && [[ "$lease" -ef "/dev/fd/$module_proxy_fd" ]]; then
+                export GOPROXY="file://$module_proxy/$generation|$GOPROXY"
+                echo "Using read-only node Go module proxy ${generation:0:12} before remote proxies."
+                break
+              fi
+              exec {module_proxy_fd}<&-
+            fi
+          done
           export MO_CI_S3_PREFIX="ci-ut/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/group-${COVERAGE_GROUP}"
           unset endpoint region apikey apisecret bucket TEST_S3FS_ALIYUN TEST_S3FS_QCLOUD
         fi
