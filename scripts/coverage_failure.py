@@ -54,6 +54,7 @@ REASONS = {
     "post_test_phase_failure": "Coverage failed after UT finished",
     "coverage_profile_artifact_upload_failure": "Coverage profile upload failed",
     "incremental_cache_validation_failure": "Incremental cache validation failed",
+    "internal_deadline": "Coverage UT timed out",
     "fallback_deadline": "Coverage UT timed out",
     "runner_unresponsive": "Coverage UT runner stopped responding",
     "runner_exit_without_status": "Coverage UT runner exited before recording a result",
@@ -167,7 +168,8 @@ def status_details(status):
     if not isinstance(status, dict) or status.get("result") not in ("failed", "timeout"):
         return None
     reason = status.get("reason")
-    return phase_details(status.get("phase_failure")) or (REASONS.get(reason) if isinstance(reason, str) else None)
+    details = (phase_details(status.get("phase_failure")), REASONS.get(reason) if isinstance(reason, str) else None)
+    return " · ".join(detail for detail in details if detail) or None
 
 
 def read_phase(path):
@@ -177,8 +179,19 @@ def read_phase(path):
         return source.read(4096).decode("ascii", errors="replace").splitlines()
 
 
+def read_status(path):
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        with path.open("rb") as source:
+            data = source.read(32769)
+        return json.loads(data) if len(data) <= 32768 else None
+    except (OSError, ValueError):
+        return None
+
+
 if __name__ == "__main__":
-    command, path = sys.argv[1:]
+    command, path, *extra = sys.argv[1:]
     if command == "smoke":
         print("\n".join(smoke_lines(Path(path))))
     elif command == "lines":
@@ -186,5 +199,9 @@ if __name__ == "__main__":
         if lines:
             print(json.dumps(lines))
     elif command == "display":
-        if detail := phase_details(read_phase(Path(path))):
+        lines = safe_phase(read_phase(Path(path)))
+        status = read_status(Path(extra[0]))
+        if isinstance(status, dict) and lines:
+            status["phase_failure"] = lines
+        if detail := status_details(status) or phase_details(lines):
             print(detail)

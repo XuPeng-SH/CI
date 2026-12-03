@@ -1032,7 +1032,7 @@ jobs:
         status="$RUNNER_TEMP/ut-coverage-status.json"
         failure="$RUNNER_TEMP/ut-failure-compact.txt"
         phase="$RUNNER_TEMP/ut-coverage-phase-failure.txt"
-        if [[ -s "$phase" ]] && detail=$(python3 "$RUNNER_TEMP/coverage_failure.py" display "$phase") && [[ -n "$detail" ]]; then
+        if detail=$(python3 "$RUNNER_TEMP/coverage_failure.py" display "$phase" "$status") && [[ -n "$detail" ]]; then
           printf '::error title=Coverage failure::%s\n' "$detail"
           printf '### Coverage failure\n\n%s\n' "$detail" >> "$GITHUB_STEP_SUMMARY"
         elif [[ -s "$status" && ! -L "$status" ]]; then

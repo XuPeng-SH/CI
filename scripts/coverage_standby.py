@@ -1,11 +1,11 @@
 """Exclusive admission for ONE coverage group. All writes are confined to trusted hosted jobs."""
 import hashlib
-import http.client
 import io
 import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import time
 import urllib.error
@@ -47,6 +47,8 @@ WORKER_READ_RECOVERY_SECONDS = 90
 # A running or completed worker can outlast one GitHub quota window.
 RESULT_RATE_LIMIT_RECOVERY_SECONDS = 60 * 60
 PROGRESS_INTERVAL = 300
+FAILURE_DIAGNOSTIC_SECONDS = 10
+FAILURE_PROBE_DENIED = 75
 CANCEL_CONFIRM_SECONDS = 5 * 60
 DISPATCH_METADATA_POLLS = 24
 WORKER_METADATA_POLL_SECONDS = 5
@@ -1355,23 +1357,60 @@ def worker_progress(r, group, pool, *, cache=None):
     return (f"{site}: {phase}" if site else phase), url
 
 
-def report_worker_failure(r, group, pool, cache):
+def failure_probe(r, group, pool, part):
+    """Read one optional diagnostic in a disposable process."""
+    scale_set = os.environ.get("COVERAGE_CS_SCALE_SET") or None
+    with admission_window(time.monotonic() + FAILURE_DIAGNOSTIC_SECONDS):
+        if part == "location":
+            target = observe(r, {"group": group, "scale_set": scale_set}, pool)
+            if target:
+                return {"id": target.get("id"), "runner_name": target.get("runner_name")}
+            return None
+        check(part == "status", "invalid failure diagnostic")
+        status = artifact(r, f"ut-coverage-status-group-{group}-attempt-1", "ut-coverage-status.json")
+        return status_details(status)
+
+
+def run_failure_probe(r, group, pool, part, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("failure diagnostic deadline exceeded")
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.coverage_standby", "failure_probe", str(r), str(group), pool, part],
+        cwd=Path(__file__).resolve().parent.parent,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, check=True, timeout=remaining,
+    )
+    return json.loads(result.stdout)
+
+
+def report_worker_failure(r, group, pool):
     scale_set = os.environ.get("COVERAGE_CS_SCALE_SET") or None
     target, detail = None, None
-    # Diagnostics are best effort and share a short deadline. Never add calls
-    # to the polling loop or use a worker-supplied string to decide success.
+    try_status = True
+    deadline = time.monotonic() + FAILURE_DIAGNOSTIC_SECONDS
+    # These reads are optional. A child process lets the parent enforce one
+    # deadline even when a socket or DNS call keeps making slow progress.
     try:
-        with admission_window(time.monotonic() + 10):
-            target = observe(r, {"group": group, "scale_set": scale_set}, pool, cache=cache)
-            status = artifact(r, f"ut-coverage-status-group-{group}-attempt-1",
-                              "ut-coverage-status.json")
-            detail = status_details(status)
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
-            RuntimeError, zipfile.BadZipFile) as error:
-        if isinstance(error, urllib.error.HTTPError):
-            error.close()
+        location = run_failure_probe(r, group, pool, "location", deadline)
+        if location is not None and not isinstance(location, dict):
+            raise ValueError("invalid failure location")
+        target = location
+    except subprocess.CalledProcessError as error:
+        # Do not add another request when GitHub denies or throttles access.
+        try_status = error.returncode != FAILURE_PROBE_DENIED
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
+    if try_status:
+        try:
+            status = run_failure_probe(r, group, pool, "status", deadline)
+            if status is not None and not isinstance(status, str):
+                raise ValueError("invalid failure status")
+            detail = status
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            pass
     runner = (target or {}).get("runner_name") or ""
-    location = runner if runner_matches_pool(runner, "cs") else scale_set
+    location = runner if isinstance(runner, str) and runner_matches_pool(runner, "cs") else scale_set
     site = "Shanghai IDC" if pool == "idc" else "CS"
     if pool == "cs" and location and (location == runner or location in FIRST_CS_POOLS):
         _, region, _, node, *_ = location.split("-")
@@ -1401,7 +1440,7 @@ def wait():
         check(m["id"] == r and m["run_attempt"] == 1, "selected worker attempt identity mismatch")
         if m["status"] == "completed":
             if m["conclusion"] != "success":
-                report_worker_failure(r, group, pool, cache)
+                report_worker_failure(r, group, pool)
                 raise SystemExit(1)
             print(f"Group {group}: Coverage UT passed — {run_url(r)}", flush=True)
             return
@@ -1418,4 +1457,14 @@ def wait():
 
 if __name__ == "__main__":
     check(os.environ["GITHUB_REPOSITORY"] == REPO, "unexpected caller repository")
-    {"choose": choose, "admit": admit, "wait": wait, "revoke": revoke}[sys.argv[1]]()
+    if sys.argv[1] == "failure_probe":
+        try:
+            value = failure_probe(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5])
+        except urllib.error.HTTPError as error:
+            if error.code in (401, 403, 429) or (error.headers or {}).get("Retry-After") is not None:
+                error.close()
+                raise SystemExit(FAILURE_PROBE_DENIED) from None
+            raise
+        print(json.dumps(value))
+    else:
+        {"choose": choose, "admit": admit, "wait": wait, "revoke": revoke}[sys.argv[1]]()

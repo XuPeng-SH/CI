@@ -2,8 +2,13 @@ import unittest
 import zipfile
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from itertools import chain, repeat
 from pathlib import Path
@@ -1904,6 +1909,16 @@ class QueueRecovery(unittest.TestCase):
 
 
 class Progress(unittest.TestCase):
+    @staticmethod
+    def run_failure_probe_inline(args, **kwargs):
+        # Exercise the same probe and parent parsing with the mocked Actions API.
+        run_id, group, pool, part = args[-4:]
+        try:
+            value = s.failure_probe(int(run_id), int(group), pool, part)
+        except Exception as error:
+            raise subprocess.CalledProcessError(1, args) from error
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(value))
+
     def test_wait_recovers_status_on_the_original_attempt(self):
         path = "/actions/runs/123/attempts/1"
         date = "Sat, 28 Nov 2026 00:00:00 GMT"
@@ -1993,11 +2008,12 @@ class Progress(unittest.TestCase):
     def test_progress_is_best_effort_and_child_result_is_authoritative(self):
         env = dict(CHILD="123", GROUP="1", POOL="cs")
         for conclusion in ("success", "failure"):
-            with self.subTest(conclusion=conclusion), patch.dict(os.environ, env), \
+            with self.subTest(conclusion=conclusion), patch.dict(os.environ, dict(env, GITHUB_STEP_SUMMARY="")), \
                  patch.object(s, "worker_attempt", side_effect=[dict(id=123, run_attempt=1, status="in_progress"),
                      dict(id=123, status="completed", run_attempt=1, conclusion=conclusion)]), \
                  patch.object(s, "worker_progress", side_effect=OSError("do not print API details")), \
                  patch.object(s, "artifact", return_value=None), patch.object(s, "observe", return_value=None), \
+                 patch.object(s.subprocess, "run", side_effect=self.run_failure_probe_inline), \
                  patch.object(s.time, "sleep"), patch("builtins.print") as out:
                 if conclusion == "success":
                     s.wait()
@@ -2043,6 +2059,7 @@ class Progress(unittest.TestCase):
                      patch.object(s, "api", side_effect=[(dict(jobs=[target], total_count=1), 0),
                                                          (dict(artifacts=[artifact]), 0), redirect]) as api, \
                      patch.object(s.urllib.request, "urlopen", return_value=BytesIO(body)) as download, \
+                     patch.object(s.subprocess, "run", side_effect=self.run_failure_probe_inline), \
                      patch("builtins.print") as output:
                     with self.assertRaisesRegex(SystemExit, "1"):
                         s.wait()
@@ -2066,17 +2083,188 @@ class Progress(unittest.TestCase):
             ({"result": "failed", "reason": "runner_build_dependencies_failure"},
              None, "Runner dependency setup failed before UT started"),
         ):
-            with patch.dict(os.environ, dict(COVERAGE_CS_SCALE_SET="")), \
+            with patch.dict(os.environ, dict(COVERAGE_CS_SCALE_SET="", GITHUB_STEP_SUMMARY="")), \
                  patch.object(s, "observe", return_value=target) as observe, \
                  patch.object(s, "artifact", return_value=status,
-                              side_effect=error), patch("builtins.print") as output:
-                s.report_worker_failure(123, 0, "idc", {})
-            observe.assert_called_once_with(123, dict(group=0, scale_set=None), "idc", cache={})
+                              side_effect=error), \
+                 patch.object(s.subprocess, "run", side_effect=self.run_failure_probe_inline), \
+                 patch("builtins.print") as output:
+                s.report_worker_failure(123, 0, "idc")
+            observe.assert_called_once_with(123, dict(group=0, scale_set=None), "idc")
             line = str(output.call_args_list)
             self.assertIn("Shanghai IDC", line)
             self.assertIn(expected, line)
             self.assertIn("runs/123/job/312", line)
             self.assertNotIn("credential-marker", line)
+
+    def test_failure_probes_share_one_deadline(self):
+        target = {"id": 312, "runner_name": "cs-ruh-nc-n0-pr-v1-abc-runner-def"}
+        for first in (target, subprocess.CalledProcessError(1, [])):
+            responses = [first if isinstance(first, Exception) else subprocess.CompletedProcess([], 0, stdout=json.dumps(first)),
+                         subprocess.CompletedProcess([], 0, stdout=json.dumps("Coverage setup failed"))]
+            with self.subTest(first=first), patch.object(s.time, "monotonic", side_effect=[0, 0, 7]), \
+                 patch.object(s.subprocess, "run", side_effect=responses) as run, \
+                 patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}), patch("builtins.print") as output:
+                s.report_worker_failure(123, 1, "cs")
+            self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [10, 3])
+            self.assertIn("Coverage setup failed", str(output.call_args_list))
+            if first is target:
+                self.assertIn("runs/123/job/312", str(output.call_args_list))
+
+    def test_failure_diagnostic_cli_and_slow_responses(self):
+        # Only the HTTP transport is redirected. The production python -m
+        # entrypoint, JSON parsing, artifact validation and subprocess run.
+        sitecustomize = '''
+import os, time, urllib.error, urllib.parse, urllib.request
+time.sleep(float(os.environ.get("CI_TEST_CHILD_START_DELAY", "0")))
+base = os.environ["CI_TEST_ENDPOINT"]
+open_local = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+class GitHub:
+    def open(self, request, timeout=None):
+        parsed = urllib.parse.urlsplit(request.full_url)
+        if parsed.path.endswith("/actions/artifacts/71/zip"):
+            raise urllib.error.HTTPError(request.full_url, 302, "", {"Location": "https://example.invalid/credential-marker"}, None)
+        path = parsed.path + ("?" + parsed.query if parsed.query else "")
+        local = urllib.request.Request(base + path, headers=dict(request.header_items()))
+        return open_local(local, timeout=timeout)
+urllib.request.build_opener = lambda *args, **kwargs: GitHub()
+def open_download(url, timeout=None):
+    headers = dict(url.header_items()) if isinstance(url, urllib.request.Request) else {}
+    local = urllib.request.Request(base + "/download", headers=headers)
+    return open_local(local, timeout=timeout)
+urllib.request.urlopen = open_download
+'''
+        scale_set = "cs-ruh-nc-n0-pr-v1"
+        target = dict(id=312, run_id=123, run_attempt=1, status="completed", runner_id=9,
+                      name="cs / Coverage reservation CS group 1", labels=[scale_set],
+                      runner_name=scale_set + "-abc-runner-def")
+        archive = BytesIO()
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as writer:
+            writer.writestr("ut-coverage-status.json", json.dumps({"result": "failed", "phase_failure": [
+                "phase=cs_s3_smoke status=1",
+                "smoke_failed_test=TestS3FSFromSpecs/cs-s3/streaming_write",
+                "smoke_signal=deadline_exceeded",
+            ]}))
+        original_probe, original_popen = s.run_failure_probe, subprocess.Popen
+        for scenario in (None, "location", "status", "startup", 404, 503, 401, 403, 429, "retry_after"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                started, stopped, disconnect = threading.Event(), threading.Event(), threading.Event()
+                started_at, requests = [], []
+
+                class Fixture(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        path = self.path.split("?", 1)[0]
+                        requests.append((path, self.headers.get("Authorization")))
+                        is_jobs = path.endswith("/attempts/1/jobs")
+                        is_download = path == "/download"
+                        if is_jobs:
+                            if scenario == "retry_after":
+                                self.send_response(503)
+                                self.send_header("Retry-After", "120")
+                                self.end_headers()
+                                return
+                            if isinstance(scenario, int):
+                                self.send_error(scenario)
+                                return
+                            data = json.dumps({"jobs": [target], "total_count": 1}).encode()
+                        elif path.endswith("/runs/123/artifacts"):
+                            name = "ut-coverage-status-group-1-attempt-1"
+                            data = json.dumps({"artifacts": [{"id": 71, "name": name, "expired": False,
+                                                              "size_in_bytes": len(archive.getvalue())}]}).encode()
+                        elif is_download:
+                            data = archive.getvalue()
+                        else:
+                            self.send_error(404)
+                            return
+                        slow = (scenario == "location" and is_jobs) or (scenario == "status" and is_download)
+                        self.send_response(200)
+                        self.send_header("Content-Length", "400" if slow else str(len(data)))
+                        self.end_headers()
+                        try:
+                            if not slow:
+                                self.wfile.write(data)
+                                return
+                            started_at.append(time.monotonic())
+                            started.set()
+                            for _ in range(400):
+                                if stopped.wait(0.05):
+                                    break
+                                self.wfile.write(b"x")
+                                self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            disconnect.set()
+
+                    def log_message(self, *args):
+                        pass
+
+                server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+                server.daemon_threads = True
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                Path(directory, "sitecustomize.py").write_text(sitecustomize)
+                summary = Path(directory) / "summary"
+                env = {"GITHUB_STEP_SUMMARY": str(summary), "GITHUB_REPOSITORY": s.REPO,
+                       "ACTIONS_TOKEN": "test-only", "COVERAGE_CS_SCALE_SET": scale_set,
+                       "CI_TEST_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
+                       "PYTHONPATH": directory, "http_proxy": "http://127.0.0.1:1", "no_proxy": ""}
+                if isinstance(scenario, int) or scenario == "retry_after":
+                    env["COVERAGE_CS_SCALE_SET"] = ""
+                if scenario == "startup":
+                    env["CI_TEST_CHILD_START_DELAY"] = "3"
+
+                def spawn_ready(*args, **kwargs):
+                    process = original_popen(*args, **kwargs)
+                    # Isolate stalled reads from startup; the separate startup
+                    # case exercises the real deadline without this handshake.
+                    if scenario in ("location", "status") and args[0][-1] == scenario:
+                        deadline = time.monotonic() + 30
+                        while not started.wait(0.05):
+                            if process.poll() is not None or time.monotonic() >= deadline:
+                                process.kill()
+                                process.communicate()
+                                raise AssertionError("the diagnostic subprocess did not reach the server")
+                    return process
+
+                def probe(r, group, pool, part, deadline):
+                    if scenario == "status" and part == "location":
+                        return {"id": target["id"], "runner_name": target["runner_name"]}
+                    return original_probe(r, group, pool, part, deadline)
+
+                try:
+                    with patch.dict(os.environ, env), \
+                         patch.object(s, "FAILURE_DIAGNOSTIC_SECONDS", 1 if scenario == "startup" else 2 if scenario in ("location", "status") else 30), \
+                         patch.object(s, "run_failure_probe", side_effect=probe), \
+                         patch.object(s.subprocess, "Popen", side_effect=spawn_ready), \
+                         patch("builtins.print") as output:
+                        started_report = time.monotonic()
+                        s.report_worker_failure(123, 1, "cs")
+                        completed_at = time.monotonic()
+                    if scenario == "startup":
+                        self.assertFalse(requests, "startup timeout must not require an HTTP response")
+                        self.assertLess(completed_at - started_report, 8)
+                    elif scenario in ("location", "status"):
+                        self.assertTrue(started.is_set())
+                        self.assertLess(completed_at - started_at[0], 8)
+                        self.assertTrue(disconnect.wait(3), "the timed-out child must release the connection")
+                        if scenario == "location":
+                            self.assertEqual(len(requests), 1, "the expired deadline must prevent another API call")
+                    elif scenario in (None, 404, 503):
+                        self.assertTrue(any(path.endswith("/attempts/1/jobs") and auth == "Bearer test-only"
+                                            for path, auth in requests))
+                        self.assertIn(("/download", None), requests)
+                    else:
+                        self.assertEqual(len(requests), 1, "denied requests must not cause another API call")
+                    expected_url = s.run_url(123) + ("/job/312" if scenario in (None, "status") else "")
+                    for content in (summary.read_text(), str(output.call_args_list)):
+                        self.assertIn("streaming_write" if scenario in (None, 404, 503) else "worker did not pass", content)
+                        self.assertIn(expected_url, content)
+                        self.assertNotIn("credential-marker", content)
+                    self.assertEqual(output.call_count, 1)
+                finally:
+                    stopped.set()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2)
 
     def test_job_details_are_rate_limited_but_child_result_is_polled_each_time(self):
         now = 0

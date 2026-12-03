@@ -8,6 +8,8 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.coverage_failure import status_details
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -104,25 +106,80 @@ class CoverageFailureDisplayTest(unittest.TestCase):
         self.assertNotIn("not for the console", result.stdout)
 
     def test_status_and_worker_annotation_use_the_same_sanitized_phase(self):
+        cases = (
+            (["phase=cs_s3_smoke status=1", "smoke_failed_test=TestS3FSFromSpecs/cs-s3/streaming_write",
+              "smoke_location=file_service_test.go:943", "smoke_signal=deadline_exceeded"], None, False,
+             "CS S3 smoke (Coverage UT did not start) (exit 1) · TestS3FSFromSpecs/cs-s3/streaming_write · "
+             "file_service_test.go:943 · deadline exceeded"),
+            (["phase=discover_packages status=124"], None, True,
+             "Go package discovery (exit 124) · Coverage phase timed out"),
+            ([], "producer_timeout", False, "Coverage UT timed out"),
+        )
+        for phase, status, timeout, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as folder:
+                temp = Path(folder)
+                if phase:
+                    (temp / "ut-coverage-phase-failure.txt").write_text(
+                        "\n".join(phase + ["credential-marker=secret", "smoke_location=https://secret.test"]) + "\n")
+                if status == "producer_timeout":
+                    child = ("import signal,sys,time; signal.signal(signal.SIGQUIT, lambda *_: sys.exit(0)); "
+                             "print('{\"Action\":\"run\",\"Test\":\"TestSlow\"}', flush=True); time.sleep(30)")
+                    producer = subprocess.run([
+                        sys.executable, str(ROOT / "scripts/run_coverage_ut.py"),
+                        "--report", str(temp / "ut-coverage-report.json"), "--progress", str(temp / "progress"),
+                        "--status", str(temp / "ut-coverage-status.json"),
+                        "--timeout-diagnostics", str(temp / "ut-coverage-timeout.txt"),
+                        "--cwd", folder, "--timeout-seconds", "1", "--heartbeat-seconds", "1",
+                        "--console-heartbeat-seconds", "1", "--", sys.executable, "-c", child,
+                    ], text=True, capture_output=True, timeout=30)
+                    self.assertEqual(producer.returncode, 124, producer.stderr)
+                elif status:
+                    (temp / "ut-coverage-status.json").write_text(json.dumps(status))
+                if timeout:
+                    (temp / "ut-coverage-timeout.txt").write_text("deadline")
+                proc = self.run_reporting_step(
+                    "    - id: coverage_status\n", "    - id: render_coverage_report\n", temp,
+                    dict(COVERAGE_SITE="ruh", COVERAGE_OUTCOME="failure", BUILD_TOOLS_OUTCOME="success",
+                         NODE_CACHE_OUTCOME="success", PROFILE_UPLOAD_OUTCOME="skipped", CACHE_ACCEPTANCE_OUTCOME="success"))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                payload = json.loads((temp / "ut-coverage-status.json").read_text())
+                if phase:
+                    self.assertEqual(payload["phase_failure"], phase)
+                self.assertEqual(status_details(payload), expected)
+                red = self.run_failure_step(temp)
+                self.assertEqual(red.returncode, 1)
+                self.assertIn(f"::error title=Coverage failure::{expected}", red.stdout)
+                self.assertNotIn("credential-marker", red.stdout)
+
+    def test_worker_annotation_falls_back_to_phase_when_status_is_unreadable(self):
+        for kind in ("missing", "invalid", "oversized", "symlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as folder:
+                temp = Path(folder)
+                (temp / "ut-coverage-phase-failure.txt").write_text("phase=prepare_cgo status=2\n")
+                status = temp / "ut-coverage-status.json"
+                if kind == "invalid":
+                    status.write_text("{")
+                elif kind == "oversized":
+                    status.write_text("x" * 32769)
+                elif kind == "symlink":
+                    target = temp / "secret"
+                    target.write_text('{"result":"failed","reason":"credential-marker"}')
+                    status.symlink_to(target)
+                red = self.run_failure_step(temp)
+                self.assertEqual(red.returncode, 1)
+                self.assertIn("CGo build (exit 2)", red.stdout)
+                self.assertNotIn("credential-marker", red.stdout)
+
         with tempfile.TemporaryDirectory() as folder:
             temp = Path(folder)
-            phase = ["phase=cs_s3_smoke status=1",
-                     "smoke_failed_test=TestS3FSFromSpecs/cs-s3/streaming_write",
-                     "smoke_location=file_service_test.go:943", "smoke_signal=deadline_exceeded"]
-            (temp / "ut-coverage-phase-failure.txt").write_text(
-                "\n".join(phase + ["credential-marker=secret", "smoke_location=https://secret.test"]) + "\n")
-            proc = self.run_reporting_step(
-                "    - id: coverage_status\n", "    - id: render_coverage_report\n", temp,
-                dict(COVERAGE_SITE="ruh", COVERAGE_OUTCOME="failure", BUILD_TOOLS_OUTCOME="success",
-                     NODE_CACHE_OUTCOME="success", PROFILE_UPLOAD_OUTCOME="skipped", CACHE_ACCEPTANCE_OUTCOME="success"))
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            payload = json.loads((temp / "ut-coverage-status.json").read_text())
-            self.assertEqual(payload["phase_failure"], phase)
+            (temp / "ut-coverage-phase-failure.txt").write_text("incomplete\n")
+            (temp / "ut-coverage-status.json").write_text(json.dumps({
+                "result": "timeout", "reason": "coverage_phase_deadline",
+                "phase_failure": ["phase=prepare_cgo status=124"],
+            }))
             red = self.run_failure_step(temp)
             self.assertEqual(red.returncode, 1)
-            self.assertIn("::error title=Coverage failure::CS S3 smoke (Coverage UT did not start)", red.stdout)
-            self.assertIn("file_service_test.go:943", red.stdout)
-            self.assertNotIn("credential-marker", red.stdout)
+            self.assertIn("CGo build (exit 124) · Coverage phase timed out", red.stdout)
 
     @unittest.skipUnless(shutil.which("jq"), "requires jq, installed on coverage runners")
     def test_status_keeps_the_first_failed_phase_and_fails_closed_on_its_own_checks(self):
