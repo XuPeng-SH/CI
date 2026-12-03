@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class CoverageFailureDisplayTest(unittest.TestCase):
     def run_reporting_step(self, start, end, temp, env, preamble=""):
+        (temp / "coverage_failure.py").unlink(missing_ok=True)
+        (temp / "coverage_failure.py").symlink_to(ROOT / "scripts/coverage_failure.py")
         workflow = (ROOT / ".github/workflows/coverage-worker.yaml").read_text()
         block = workflow.split(start, 1)[1].split(end, 1)[0]
         script = textwrap.dedent(block.split("      run: |\n", 1)[1])
@@ -24,11 +26,14 @@ class CoverageFailureDisplayTest(unittest.TestCase):
         )
 
     def run_failure_step(self, temp):
+        (temp / "coverage_failure.py").unlink(missing_ok=True)
+        (temp / "coverage_failure.py").symlink_to(ROOT / "scripts/coverage_failure.py")
         workflow = (ROOT / ".github/workflows/coverage-worker.yaml").read_text()
         step = workflow.split("    - name: Fail on coverage UT failure\n", 1)[1]
         step = step.split("    - name: Upload persistent tool recovery evidence\n", 1)[0]
         script = textwrap.dedent(step.split("      run: |\n", 1)[1])
-        return subprocess.run(["bash", "-e", "-c", script], env={**os.environ, "RUNNER_TEMP": str(temp)},
+        return subprocess.run(["bash", "-e", "-c", script],
+                              env={**os.environ, "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(temp / "summary")},
                               text=True, capture_output=True, check=False)
 
     def test_red_step_prints_failed_test_and_reason_from_summary(self):
@@ -95,9 +100,29 @@ class CoverageFailureDisplayTest(unittest.TestCase):
             (temp / "ut-coverage-phase-failure.txt").write_text("phase=prepare_cgo status=2\nnot for the console\n")
             result = self.run_failure_step(temp)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("Coverage UT phase: prepare_cgo", result.stdout)
-        self.assertIn("Coverage UT status: coverage_phase_failure", result.stdout)
+        self.assertIn("::error title=Coverage failure::CGo build (exit 2)", result.stdout)
         self.assertNotIn("not for the console", result.stdout)
+
+    def test_status_and_worker_annotation_use_the_same_sanitized_phase(self):
+        with tempfile.TemporaryDirectory() as folder:
+            temp = Path(folder)
+            phase = ["phase=cs_s3_smoke status=1",
+                     "smoke_failed_test=TestS3FSFromSpecs/cs-s3/streaming_write",
+                     "smoke_location=file_service_test.go:943", "smoke_signal=deadline_exceeded"]
+            (temp / "ut-coverage-phase-failure.txt").write_text(
+                "\n".join(phase + ["credential-marker=secret", "smoke_location=https://secret.test"]) + "\n")
+            proc = self.run_reporting_step(
+                "    - id: coverage_status\n", "    - id: render_coverage_report\n", temp,
+                dict(COVERAGE_SITE="ruh", COVERAGE_OUTCOME="failure", BUILD_TOOLS_OUTCOME="success",
+                     NODE_CACHE_OUTCOME="success", PROFILE_UPLOAD_OUTCOME="skipped", CACHE_ACCEPTANCE_OUTCOME="success"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads((temp / "ut-coverage-status.json").read_text())
+            self.assertEqual(payload["phase_failure"], phase)
+            red = self.run_failure_step(temp)
+            self.assertEqual(red.returncode, 1)
+            self.assertIn("::error title=Coverage failure::CS S3 smoke (Coverage UT did not start)", red.stdout)
+            self.assertIn("file_service_test.go:943", red.stdout)
+            self.assertNotIn("credential-marker", red.stdout)
 
     @unittest.skipUnless(shutil.which("jq"), "requires jq, installed on coverage runners")
     def test_status_keeps_the_first_failed_phase_and_fails_closed_on_its_own_checks(self):
@@ -210,13 +235,17 @@ class CoverageFailureDisplayTest(unittest.TestCase):
         script = textwrap.dedent(step.split("      run: |\n", 1)[1].split("    - name: Print failed coverage UT", 1)[0])
         setup = script.split('cd "$GITHUB_WORKSPACE"', 1)[0]
         phases = "phase_start() {" + script.split("phase_start() {", 1)[1].split("\nphase_start discover_packages", 1)[0]
-        for phase, code, command in (
-                ("cs_s3_smoke", 7, "phase_start cs_s3_smoke; phase_end 7; exit 7"),
-                ("prepare_cgo", 124, "phase_start prepare_cgo; phase_end 124 30; exit 124"),
-                ("cs_s3_smoke", 1, "phase_start cs_s3_smoke; phase_end 0; exit 1"),
-                ("configure_coverage", 1, "exit 1")):
+        for phase, code, display, command in (
+                ("cs_s3_smoke", 7, "CS S3 smoke (Coverage UT did not start)", "phase_start cs_s3_smoke; phase_end 7; exit 7"),
+                ("discover_packages", 1, "Go package discovery", "phase_start discover_packages; phase_end 1; exit 1"),
+                ("prepare_cgo", 2, "CGo build", "phase_start prepare_cgo; phase_end 2; exit 2"),
+                ("prepare_cgo", 124, "CGo build", "phase_start prepare_cgo; phase_end 124 30; exit 124"),
+                ("cs_s3_smoke", 1, "CS S3 smoke (Coverage UT did not start)", "phase_start cs_s3_smoke; phase_end 0; exit 1"),
+                ("configure_coverage", 1, "Coverage setup", "exit 1")):
             with self.subTest(phase=phase, code=code), tempfile.TemporaryDirectory() as directory:
                 temp = Path(directory)
+                (temp / "packages").write_text("private package error\n" * 45)
+                (temp / "cgo").write_text("private linker error " + "x" * 500 + "\n")
                 fixtures = ('phase_timing="$RUNNER_TEMP/timing"\n'
                             'timeout_diagnostics="$RUNNER_TEMP/timeout"\n'
                             'cgo_log="$RUNNER_TEMP/cgo"\npackage_error="$RUNNER_TEMP/packages"\n')
@@ -226,7 +255,10 @@ class CoverageFailureDisplayTest(unittest.TestCase):
                 self.assertEqual(failure.returncode, code, failure.stderr)
                 record = (temp / "ut-coverage-phase-failure.txt").read_text()
                 self.assertTrue(record.startswith(f"phase={phase} status={code}\n"), record)
-                self.assertIn(f"Coverage UT phase: {phase}", self.run_failure_step(temp).stdout)
+                red = self.run_failure_step(temp)
+                self.assertEqual(red.returncode, 1)
+                self.assertIn(f"::error title=Coverage failure::{display} (exit {code})", red.stdout)
+                self.assertNotIn("private", red.stdout)
 
     def test_red_step_prefixes_and_bounds_log_output(self):
         with tempfile.TemporaryDirectory() as directory:

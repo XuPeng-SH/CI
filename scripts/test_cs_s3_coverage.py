@@ -415,14 +415,22 @@ phase_end() { printf 'phase=cs_s3_smoke status=%s\\n' "$1" > "$phase_failure"; }
                 dict(Action="fail", Test=names[1] + "/credential-marker"),
                 dict(Action="fail", Test="TestCITestS3FixtureSafety"),
                 dict(Action="fail"),
-            ], 7, 7, ["smoke_failed_test=TestCITestS3FixtureSafety", f"smoke_failed_test={names[1]}"]),
+            ], 7, 7, [f"smoke_failed_test={names[1]}", "smoke_failed_test=TestCITestS3FixtureSafety"]),
             ("cleanup_deadline", [
                 dict(Action="output", Test=names[-1], Output="PUT credential-marker: context deadline exceeded"),
                 dict(Action="fail", Test=names[-1]),
                 dict(Action="output", Test=fixture_test, Output=cleanup_output),
                 dict(Action="output", Output="panic: test timed out after 5m0s\n"),
-            ], 7, 7, ["smoke_operation=remove_fixture_object smoke_http_status=0 smoke_error_code=DeadlineExceeded",
-                      f"smoke_failed_test={names[-1]}"]),
+            ], 7, 7, [f"smoke_failed_test={names[-1]}"]),
+            ("streaming_write_timeout", [
+                dict(Action="output", Test=names[-1], Output="    file_service_test.go:943: \n"),
+                dict(Action="output", Test=names[-1], Output="        Error: Received unexpected error:\n"),
+                dict(Action="output", Test=names[-1], Output="                context.deadlineExceededError{} credential-marker\n"),
+                dict(Action="output", Test=names[-1], Output="    file_service_test.go:956: \n"),
+                dict(Action="output", Test=names[-1], Output="        Error: connection refused"),
+                dict(Action="fail", Test=names[-1]),
+            ], 1, 1, [f"smoke_failed_test={names[-1]}", "smoke_location=file_service_test.go:943",
+                      "smoke_signal=deadline_exceeded"]),
             ("missing_bucket", [dict(Action="output", Test=fixture_test, Output=
                 "CS S3 list fixture prefix failed (HTTP 404, code NoSuchBucket, type minio.ErrorResponse)\n")],
              7, 7, ["smoke_operation=list_fixture_prefix smoke_http_status=404 smoke_error_code=NoSuchBucket"]),
@@ -436,6 +444,7 @@ phase_end() { printf 'phase=cs_s3_smoke status=%s\\n' "$1" > "$phase_failure"; }
         for mode, events, go_exit, expected_exit, diagnostics in cases:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
+                (root / "coverage_failure.py").symlink_to(DIRECTORY.parents[1] / "scripts/coverage_failure.py")
                 (root / "events").write_text("\n".join(map(json.dumps, events)) + "\n")
                 go = root / "go"
                 go.write_text('#!/bin/sh\ncat "$RUNNER_TEMP/events"\nexit "$TEST_EXIT"\n')

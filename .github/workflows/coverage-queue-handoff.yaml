@@ -50,6 +50,7 @@ jobs:
         ref: ${{ job.workflow_sha }}
         sparse-checkout: |
           scripts/coverage_standby.py
+          scripts/coverage_failure.py
           scripts/coverage_cs_capacity.py
           scripts/coverage_pr_entry.py
         sparse-checkout-cone-mode: false

@@ -27,6 +27,7 @@ on:
       - 'scripts/coverage_cs_build_tools.sh'
       - 'scripts/test_coverage_cs_build_tools.py'
       - 'scripts/coverage_standby.py'
+      - 'scripts/coverage_failure.py'
       - 'scripts/test_coverage_standby.py'
       - 'scripts/coverage_cs_capacity.py'
       - 'scripts/coverage_preflight_placement.sh'

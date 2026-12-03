@@ -1,4 +1,5 @@
 import unittest
+import zipfile
 import json
 import os
 import tempfile
@@ -1996,14 +1997,86 @@ class Progress(unittest.TestCase):
                  patch.object(s, "worker_attempt", side_effect=[dict(id=123, run_attempt=1, status="in_progress"),
                      dict(id=123, status="completed", run_attempt=1, conclusion=conclusion)]), \
                  patch.object(s, "worker_progress", side_effect=OSError("do not print API details")), \
+                 patch.object(s, "artifact", return_value=None), patch.object(s, "observe", return_value=None), \
                  patch.object(s.time, "sleep"), patch("builtins.print") as out:
                 if conclusion == "success":
                     s.wait()
                 else:
-                    with self.assertRaisesRegex(ValueError, "selected coverage group did not pass"):
+                    with self.assertRaisesRegex(SystemExit, "1"):
                         s.wait()
                 self.assertIn("worker details temporarily unavailable", str(out.call_args_list))
                 self.assertNotIn("do not print API details", str(out.call_args_list))
+
+    def test_terminal_failure_reports_sanitized_phase_and_exact_worker(self):
+        scale_set = "cs-ruh-nc-n0-pr-v1"
+        env = dict(CHILD="123", GROUP="1", POOL="cs", COVERAGE_CS_SCALE_SET=scale_set)
+        status = {"result": "failed", "phase_failure": [
+            "phase=cs_s3_smoke status=1",
+            "smoke_failed_test=TestS3FSFromSpecs/cs-s3/streaming_write",
+            "smoke_location=file_service_test.go:943",
+            "smoke_signal=deadline_exceeded",
+            "key=credential-marker",
+        ]}
+        target = dict(id=312, run_id=123, run_attempt=1, status="completed", runner_id=9,
+                      name="cs / Coverage reservation CS group 1", labels=[scale_set],
+                      runner_name=scale_set + "-abc-runner-def")
+        archive = BytesIO()
+        member = "ut-coverage-status.json"
+        filename = "ut-coverage-status-group-1-attempt-1"
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as writer:
+            writer.writestr(member, json.dumps(status))
+        valid = archive.getvalue()
+        # Keep the ZIP metadata intact and set an invalid DEFLATE block type.
+        payload_offset = 30 + len(member)  # Local file header and filename, without extra fields.
+        corrupted = valid[:payload_offset] + b"\x07" + valid[payload_offset + 1:]
+        for body, details in (
+            (valid, ("Coverage UT did not start", "streaming_write", "file_service_test.go:943")),
+            (corrupted, ("worker did not pass",)),
+        ):
+            with self.subTest(corrupted=body == corrupted), tempfile.TemporaryDirectory() as directory:
+                summary = Path(directory) / "summary"
+                artifact = dict(id=71, name=filename, expired=False, size_in_bytes=len(body))
+                redirect = urllib.error.HTTPError("", 302, "", {"Location": "https://example.com/credential-marker"}, None)
+                with patch.dict(os.environ, dict(env, GITHUB_STEP_SUMMARY=str(summary))), \
+                     patch.object(s, "worker_attempt", return_value=dict(
+                         id=123, run_attempt=1, status="completed", conclusion="failure")), \
+                     patch.object(s, "api", side_effect=[(dict(jobs=[target], total_count=1), 0),
+                                                         (dict(artifacts=[artifact]), 0), redirect]) as api, \
+                     patch.object(s.urllib.request, "urlopen", return_value=BytesIO(body)) as download, \
+                     patch("builtins.print") as output:
+                    with self.assertRaisesRegex(SystemExit, "1"):
+                        s.wait()
+                self.assertEqual([call.args[0] for call in api.call_args_list], [
+                    "/actions/runs/123/attempts/1/jobs?per_page=100",
+                    f"/actions/runs/123/artifacts?name={filename}&per_page=2", "/actions/artifacts/71/zip",
+                ])
+                self.assertGreater(download.call_args.kwargs["timeout"], 0)
+                self.assertLessEqual(download.call_args.kwargs["timeout"], 10)
+                for content in (summary.read_text(), str(output.call_args_list)):
+                    for expected in ("RUH n0", "runs/123/job/312", *details):
+                        self.assertIn(expected, content)
+                    self.assertNotIn("credential-marker", content)
+
+    def test_missing_or_unreadable_failure_status_keeps_the_exact_link(self):
+        target = dict(id=312, runner_name="amd64-mo-shanghai-ut-safe-abc-runner-def")
+        for status, error, expected in (
+            (None, None, "worker did not pass"),
+            (None, zipfile.BadZipFile("credential-marker"), "worker did not pass"),
+            ({"result": "passed"}, None, "worker did not pass"),
+            ({"result": "failed", "reason": "runner_build_dependencies_failure"},
+             None, "Runner dependency setup failed before UT started"),
+        ):
+            with patch.dict(os.environ, dict(COVERAGE_CS_SCALE_SET="")), \
+                 patch.object(s, "observe", return_value=target) as observe, \
+                 patch.object(s, "artifact", return_value=status,
+                              side_effect=error), patch("builtins.print") as output:
+                s.report_worker_failure(123, 0, "idc", {})
+            observe.assert_called_once_with(123, dict(group=0, scale_set=None), "idc", cache={})
+            line = str(output.call_args_list)
+            self.assertIn("Shanghai IDC", line)
+            self.assertIn(expected, line)
+            self.assertIn("runs/123/job/312", line)
+            self.assertNotIn("credential-marker", line)
 
     def test_job_details_are_rate_limited_but_child_result_is_polled_each_time(self):
         now = 0

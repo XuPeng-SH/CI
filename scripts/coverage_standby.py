@@ -1,5 +1,6 @@
 """Exclusive admission for ONE coverage group. All writes are confined to trusted hosted jobs."""
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -10,7 +11,8 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from contextlib import contextmanager
+import zlib
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -19,6 +21,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 from . import coverage_cs_capacity as capacity
+from .coverage_failure import status_details
 
 REPO = "matrixorigin/matrixone"
 API = "https://api.github.com/repos/" + REPO
@@ -1065,7 +1068,11 @@ def artifact(parent, name, filename):
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         check(z.namelist() == [filename] and z.getinfo(filename).file_size <= 32768,
               "invalid control artifact payload")
-        return json.loads(z.read(filename))
+        try:
+            payload = z.read(filename)
+        except zlib.error as error:
+            raise zipfile.BadZipFile("invalid compressed control artifact member") from error
+        return json.loads(payload)
 
 
 def metadata_read_retry(error):
@@ -1348,6 +1355,38 @@ def worker_progress(r, group, pool, *, cache=None):
     return (f"{site}: {phase}" if site else phase), url
 
 
+def report_worker_failure(r, group, pool, cache):
+    scale_set = os.environ.get("COVERAGE_CS_SCALE_SET") or None
+    target, detail = None, None
+    # Diagnostics are best effort and share a short deadline. Never add calls
+    # to the polling loop or use a worker-supplied string to decide success.
+    try:
+        with admission_window(time.monotonic() + 10):
+            target = observe(r, {"group": group, "scale_set": scale_set}, pool, cache=cache)
+            status = artifact(r, f"ut-coverage-status-group-{group}-attempt-1",
+                              "ut-coverage-status.json")
+            detail = status_details(status)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
+            RuntimeError, zipfile.BadZipFile) as error:
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
+    runner = (target or {}).get("runner_name") or ""
+    location = runner if runner_matches_pool(runner, "cs") else scale_set
+    site = "Shanghai IDC" if pool == "idc" else "CS"
+    if pool == "cs" and location and (location == runner or location in FIRST_CS_POOLS):
+        _, region, _, node, *_ = location.split("-")
+        site = f"{region.upper()} {node}"
+    url = run_url(r)
+    if target and type(target.get("id")) is int:
+        url += f"/job/{target['id']}"
+    title = f"Coverage Group {group} · {site}"
+    message = detail or "worker did not pass; see the worker for details"
+    print(f"::error title={title}::{message} — {url}", flush=True)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with suppress(OSError), open(summary, "a", encoding="utf-8") as report:
+            report.write(f"### {title}\n\n{message} · [Worker]({url})\n")
+
+
 def wait():
     r = int(os.environ["CHILD"])
     pool = os.environ["POOL"]
@@ -1361,7 +1400,9 @@ def wait():
                         deadline=time.monotonic() + RESULT_RATE_LIMIT_RECOVERY_SECONDS)
         check(m["id"] == r and m["run_attempt"] == 1, "selected worker attempt identity mismatch")
         if m["status"] == "completed":
-            check(m["conclusion"] == "success", "selected coverage group did not pass")
+            if m["conclusion"] != "success":
+                report_worker_failure(r, group, pool, cache)
+                raise SystemExit(1)
             print(f"Group {group}: Coverage UT passed — {run_url(r)}", flush=True)
             return
         now = time.monotonic()

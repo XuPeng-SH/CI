@@ -42,6 +42,7 @@ jobs:
         sparse-checkout: |
           scripts/coverage_cs_capacity.py
           scripts/coverage_standby.py
+          scripts/coverage_failure.py
           scripts/idc_coverage_s3.sh
           scripts/summarize_ut_report.py
           scripts/coverage_cs_build_tools.sh
@@ -92,6 +93,7 @@ jobs:
     - name: Preserve trusted Coverage helpers outside the PR workspace
       run: |
         set -euo pipefail
+        install -m 0444 .coverage-worker/scripts/coverage_failure.py "$RUNNER_TEMP/coverage_failure.py"
         install -m 0444 .coverage-worker/scripts/summarize_ut_report.py "$RUNNER_TEMP/coverage-summarize-ut-report.py"
         if [[ "$COVERAGE_SITE" == shanghai ]]; then
           install -m 0444 .coverage-worker/scripts/idc_coverage_s3.sh "$RUNNER_TEMP/idc_coverage_s3.sh"
@@ -496,30 +498,7 @@ jobs:
         set -e
         if (( smoke_status != 0 )); then
           phase_end "${smoke_status}"
-          # Publish only selected test names and the fixture's redacted error fields.
-          smoke_diagnostic=$(jq -nr --args '
-            def diagnostic:
-              if (.Output // "" | startswith("panic: test timed out after ")) then
-                "smoke_signal=go_test_timeout"
-              elif (.Test // "" | test("^(TestObjectStorages|TestS3FSFromSpecs)/cs-s3(/|$)")) then
-                (.Output // "") | capture(
-                  "CS S3 (?<operation>initialize fixture|list fixture prefix|remove fixture object) failed " +
-                  "\\(HTTP (?<status>[0-9]{1,3}), code " +
-                  "(?<code>AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|NoSuchBucket|RequestTimeTooSkewed|AuthorizationHeaderMalformed|InvalidRequest|DeadlineExceeded|Canceled|unknown)" +
-                  ", type [*a-zA-Z0-9_.]+\\)[[:space:]]*$"
-                ) |
-                "smoke_operation=\(.operation | gsub(" "; "_")) smoke_http_status=\(.status) smoke_error_code=\(.code)"
-              else empty end;
-            reduce inputs as $event ({reason: null, tests: []};
-              if $event.Action == "fail" and ($ARGS.positional | index($event.Test)) != null then
-                .tests |= (. + [$event.Test] | unique)
-              elif .reason == null and $event.Action == "output" then
-                .reason = ($event | first(diagnostic, null))
-              else . end
-            ) |
-            (.reason // (if .tests == [] then "smoke_signal=unknown" else empty end)),
-            (.tests[] | "smoke_failed_test=\(.)")
-          ' "${smoke_tests[@]}" < "$smoke_report") || smoke_diagnostic=smoke_signal=unknown
+          smoke_diagnostic=$(python3 "$RUNNER_TEMP/coverage_failure.py" smoke "$smoke_report") || smoke_diagnostic=smoke_signal=unknown
           printf 'CS S3 smoke failure\n%s\n' "$smoke_diagnostic"
           printf '%s\n' "$smoke_diagnostic" >> "$phase_failure"
           exit "${smoke_status}"
@@ -903,6 +882,13 @@ jobs:
           jq -n --arg result "${result}" --arg reason "${reason}" \
             '{result: $result, reason: $reason}' > "${status_tmp}"
         fi
+        if [[ "$COVERAGE_OUTCOME" == failure && "${result}" != passed ]]; then
+          phase_lines=$(python3 "$RUNNER_TEMP/coverage_failure.py" lines "$RUNNER_TEMP/ut-coverage-phase-failure.txt") || phase_lines=
+          if [[ -n "$phase_lines" ]]; then
+            jq --argjson phase "$phase_lines" '. + {phase_failure: $phase}' "${status_tmp}" > "${status_tmp}.phase"
+            mv "${status_tmp}.phase" "${status_tmp}"
+          fi
+        fi
         mv "${status_tmp}" "${status_file}"
         echo "status=${result}" >> "$GITHUB_OUTPUT"
         echo "- UT coverage producer status: \`${result}\` (reason: \`${reason}\`)." >> "$GITHUB_STEP_SUMMARY"
@@ -1003,6 +989,16 @@ jobs:
           ${{ runner.temp }}/go-rebuild-counts.json
         if-no-files-found: warn
         retention-days: 7
+    - name: Upload Coverage failure status
+      if: ${{ always() && !cancelled() && steps.coverage_status.outcome == 'success' && steps.coverage_status.outputs.status != 'passed' }}
+      timeout-minutes: 2
+      continue-on-error: true
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ut-coverage-status-group-${{ inputs.group }}-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/ut-coverage-status.json
+        if-no-files-found: ignore
+        retention-days: 7
     - id: upload_coverage_diagnostics
       name: Upload failed UT diagnostics
       if: ${{ always() && !cancelled() && steps.coverage_ut.outcome == 'failure' }}
@@ -1036,12 +1032,13 @@ jobs:
         status="$RUNNER_TEMP/ut-coverage-status.json"
         failure="$RUNNER_TEMP/ut-failure-compact.txt"
         phase="$RUNNER_TEMP/ut-coverage-phase-failure.txt"
-        echo 'Coverage UT failed.'
-        if [[ -s "$status" && ! -L "$status" ]]; then
+        if [[ -s "$phase" ]] && detail=$(python3 "$RUNNER_TEMP/coverage_failure.py" display "$phase") && [[ -n "$detail" ]]; then
+          printf '::error title=Coverage failure::%s\n' "$detail"
+          printf '### Coverage failure\n\n%s\n' "$detail" >> "$GITHUB_STEP_SUMMARY"
+        elif [[ -s "$status" && ! -L "$status" ]]; then
           jq -r '.reason | strings | gsub("[^a-zA-Z0-9_]"; "") | .[0:80] | "Coverage UT status: " + .' "$status" || true
-        fi
-        if [[ -s "$phase" && ! -L "$phase" ]]; then
-          head -c 512 "$phase" | awk '/^phase=[a-z][a-z0-9_]*([[:space:]]|$)/ {print "Coverage UT phase: " substr($1, 7, 80); exit}' || true
+        else
+          echo 'Coverage worker failed before recording its status.'
         fi
         if [[ -s "$failure" && ! -L "$failure" ]]; then
           # Keep text produced by the tests inert as GitHub workflow commands.

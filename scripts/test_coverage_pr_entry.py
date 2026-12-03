@@ -492,7 +492,7 @@ class EntryTest(unittest.TestCase):
         # budgets and profile compaction are shared by both sites.
         measured = worker.split('        phase_start discover_packages\n', 1)[1].split('    - name: Print failed coverage UT packages and tests\n', 1)[0]
         self.assertEqual(hashlib.sha256(('        phase_start discover_packages\n' + measured).encode()).hexdigest(),
-                         "246b1f9fdc0a690de3afe511b62c90e24b2d2f6c3040faac2e083505b9232ea4")
+                         "e2813ffa075e03860a6afc693aa2940923e2c27f40fd5c57e102eebfa4b31f2b")
         caller = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
         for output in ("coverage_ready:", "coverage_status:", "ut_group_runs:", "bvt_generation:"):
             self.assertIn(output, caller.split("jobs:\n", 1)[0])
