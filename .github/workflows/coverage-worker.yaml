@@ -10,6 +10,8 @@ on:
     secrets:
       TOKEN_ACTION: {required: false}
       CS_COVERAGE_CACHE_READ_TOKEN: {required: false}
+      # Accepted for compatibility with callers pinned during the rollout.
+      # Coverage never makes these secrets available to the test process.
       CS_S3_MTY_CONFIG: {required: false}
       CS_S3_MNL2_CONFIG: {required: false}
       CS_S3_JED_CONFIG: {required: false}
@@ -43,7 +45,6 @@ jobs:
           scripts/coverage_cs_capacity.py
           scripts/coverage_standby.py
           scripts/coverage_failure.py
-          scripts/idc_coverage_s3.sh
           scripts/summarize_ut_report.py
           scripts/coverage_cs_build_tools.sh
         sparse-checkout-cone-mode: false
@@ -95,11 +96,6 @@ jobs:
         set -euo pipefail
         install -m 0444 .coverage-worker/scripts/coverage_failure.py "$RUNNER_TEMP/coverage_failure.py"
         install -m 0444 .coverage-worker/scripts/summarize_ut_report.py "$RUNNER_TEMP/coverage-summarize-ut-report.py"
-        if [[ "$COVERAGE_SITE" == shanghai ]]; then
-          install -m 0444 .coverage-worker/scripts/idc_coverage_s3.sh "$RUNNER_TEMP/idc_coverage_s3.sh"
-        fi
-      env:
-        COVERAGE_SITE: ${{ steps.reader.outputs.site }}
     - name: Install CS runner build dependencies
       id: build_tools
       if: steps.reader.outputs.site != 'shanghai'
@@ -256,15 +252,6 @@ jobs:
         CS_COMPILE_CACHE_HIT: 'false'
         GOMAXPROCS: '7'
         COVERAGE_SITE: ${{ steps.reader.outputs.site }}
-        TEST_S3FS_CS: ${{ (steps.reader.outputs.site == 'mty' && secrets.CS_S3_MTY_CONFIG) ||
-          (steps.reader.outputs.site == 'mnl2' && secrets.CS_S3_MNL2_CONFIG) ||
-          (steps.reader.outputs.site == 'jed' && secrets.CS_S3_JED_CONFIG) ||
-          (steps.reader.outputs.site == 'ruh' && secrets.CS_S3_RUH_CONFIG) || '' }}
-        IDC_ENDPOINT: ${{ steps.reader.outputs.site == 'shanghai' && secrets.S3ENDPOINT || '' }}
-        IDC_REGION: ${{ steps.reader.outputs.site == 'shanghai' && secrets.S3REGION || '' }}
-        IDC_BUCKET: ${{ steps.reader.outputs.site == 'shanghai' && secrets.S3BUCKET || '' }}
-        IDC_KEY: ${{ steps.reader.outputs.site == 'shanghai' && secrets.S3APIKEY || '' }}
-        IDC_SECRET: ${{ steps.reader.outputs.site == 'shanghai' && secrets.S3APISECRET || '' }}
         COVERAGE_UT_TEST_TIMEOUT_SECONDS: '3600'
         COVERAGE_UT_HEARTBEAT_SECONDS: '15'
         COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS: '60'
@@ -290,13 +277,14 @@ jobs:
         }
         trap 'record_unreported_phase_failure "$?"' EXIT
         cd "$GITHUB_WORKSPACE"
+        # Keep fileservice coverage (including in-process fixtures), but do
+        # not discover external S3 integrations from an inherited runner env.
+        unset "${!TEST_S3FS_@}" endpoint region apikey apisecret bucket MO_CI_S3_PREFIX
+        unset IDC_ENDPOINT IDC_REGION IDC_BUCKET IDC_KEY IDC_SECRET
         if [[ "$COVERAGE_SITE" == shanghai ]]; then
-          source "$RUNNER_TEMP/idc_coverage_s3.sh"
-          configure_idc_coverage_s3 "group-${COVERAGE_GROUP}"
           unset CS_NODE_CACHE_STATE
         else
           test "${CS_CACHE_ENV:-}" = "$COVERAGE_SITE"
-          test -n "${TEST_S3FS_CS:-}" || { echo '::error::Missing local S3 configuration for the selected CS runner.'; exit 1; }
           module_proxy=/ci-cache/go-module-proxy
           # Keep the shared lock on the inherited descriptor until this step
           # and its readers exit. A concurrent retirement may win the first lookup.
@@ -313,10 +301,8 @@ jobs:
               exec {module_proxy_fd}<&-
             fi
           done
-          export MO_CI_S3_PREFIX="ci-ut/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/group-${COVERAGE_GROUP}"
-          unset endpoint region apikey apisecret bucket TEST_S3FS_ALIYUN TEST_S3FS_QCLOUD
         fi
-        echo "- Coverage runner environment: ${COVERAGE_SITE}; storage: local S3; prefix: ${MO_CI_S3_PREFIX}." >> "$GITHUB_STEP_SUMMARY"
+        echo "- Coverage runner environment: ${COVERAGE_SITE}; real S3 runs in the post-commit workflow." >> "$GITHUB_STEP_SUMMARY"
         coverage_profile="${RUNNER_TEMP}/ut-coverage.out"
         coverage_report="${RUNNER_TEMP}/ut-coverage-report.json"
         coverage_progress="${RUNNER_TEMP}/ut-coverage-progress.txt"
@@ -469,53 +455,8 @@ jobs:
         fi
         cgo_ldflags="-L${GITHUB_WORKSPACE}/cgo -lmo -Wl,-rpath,${GITHUB_WORKSPACE}/cgo -L${thirdparties_install_dir}/lib -lusearch_c -Wl,-rpath,${thirdparties_install_dir}/lib -lm"
 
-        # Probe the restricted account before either group starts. The full
-        # fileservice suite, including tree traversal, runs in group 0.
-        phase_start cs_s3_smoke
-        smoke_report="${RUNNER_TEMP}/cs-s3-smoke.json"
-        required_smoke_tests=(
-          'TestObjectStorages/cs-s3/minio/basic'
-          'TestS3FSFromSpecs/cs-s3/streaming_write'
-          'TestCSStoragePrefixScopedInitialization'
-        )
-        smoke_tests=(
-          "${required_smoke_tests[@]}"
-          'TestCITestS3ErrorRedactsDetails'
-          'TestCSStorageArgumentsPreservePrefix'
-          'TestCITestS3FixtureSafety'
-          'TestValidCITestS3Prefix'
-        )
-        smoke_selector=''
-        for smoke_test in "${smoke_tests[@]}"; do
-          # go test matches each slash-delimited component separately.
-          smoke_selector="${smoke_selector:+${smoke_selector}|}^${smoke_test//\//\$/^}\$"
-        done
-        set +e
-        env CGO_CFLAGS="${cgo_cflags}" CGO_LDFLAGS="${cgo_ldflags}" \
-          go test -mod=readonly -count=1 -json -short -tags matrixone_test -timeout=5m \
-          ./pkg/fileservice -run "$smoke_selector" > "$smoke_report"
-        smoke_status=$?
-        set -e
-        if (( smoke_status != 0 )); then
-          phase_end "${smoke_status}"
-          smoke_diagnostic=$(python3 "$RUNNER_TEMP/coverage_failure.py" smoke "$smoke_report") || smoke_diagnostic=smoke_signal=unknown
-          printf 'CS S3 smoke failure\n%s\n' "$smoke_diagnostic"
-          printf '%s\n' "$smoke_diagnostic" >> "$phase_failure"
-          exit "${smoke_status}"
-        fi
-        for required in "${required_smoke_tests[@]}"; do
-          jq -e --arg test_name "$required" 'select(.Action == "pass" and .Test == $test_name)' "$smoke_report" >/dev/null || {
-            phase_end 1
-            printf 'smoke_missing_test_pass=%s\n' "$required" >> "$phase_failure"
-            echo "::error::Required CS S3 smoke test did not pass: ${required}"
-            exit 1
-          }
-        done
-        phase_end 0
-        echo '- Restricted-account S3 initialization, basic and streaming smoke passed.' >> "$GITHUB_STEP_SUMMARY"
-
         phase_name=launch_coverage_suite
-        # Keep the same all-package scope, using environment-local CS S3.
+        # Keep the same all-package scope. Fileservice still runs its local tests.
         # Save the verbose JSON report as an artifact
         # rather than flooding the Actions console; the next step prints a
         # concise parsed failure summary when this command fails.
@@ -676,14 +617,6 @@ jobs:
         fi
         test -s "${coverage_report}"
         test -s "${coverage_profile}"
-        if [[ "${COVERAGE_GROUP}" == '0' ]]; then
-          for required in 'TestObjectStorages/cs-s3/minio/basic' 'TestS3FSFromSpecs/cs-s3/streaming_write'; do
-            jq -e --arg test_name "$required" 'select(.Action == "pass" and .Package == "github.com/matrixorigin/matrixone/pkg/fileservice" and .Test == $test_name)' "${coverage_report}" >/dev/null || {
-              echo "::error::Required CS S3 test did not pass: ${required}"
-              exit 1
-            }
-          done
-        fi
         phase_start compact_profile
         # -coverpkg repeats instrumented blocks for every test package. The
         # Go helper ORs exact block hits with memory proportional to unique
@@ -931,7 +864,7 @@ jobs:
       continue-on-error: ${{ steps.coverage_ut.outcome == 'failure' }}
       env:
         ACTUAL_RUNNER: ${{ runner.name }}
-        STORAGE_MODE: ${{ steps.reader.outputs.site == 'shanghai' && 'idc-s3' || 'cs-s3' }}
+        STORAGE_MODE: local-only
         COVERAGE_OUTCOME: ${{ steps.coverage_ut.outcome }}
       run: |
         set -euo pipefail

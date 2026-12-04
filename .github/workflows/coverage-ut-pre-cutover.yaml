@@ -102,19 +102,20 @@ jobs:
         env:
           TEST_S3FS_ALIYUN: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.TEST_S3FS_ALIYUN || '' }}
           TEST_S3FS_QCLOUD: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.TEST_S3FS_QCLOUD || '' }}
-          S3ENDPOINT: ${{ secrets.S3ENDPOINT }}
-          S3REGION: ${{ secrets.S3REGION }}
-          S3APIKEY: ${{ secrets.S3APIKEY }}
-          S3APISECRET: ${{ secrets.S3APISECRET }}
-          S3BUCKET: ${{ secrets.S3BUCKET }}
+          S3ENDPOINT: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3ENDPOINT || '' }}
+          S3REGION: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3REGION || '' }}
+          S3APIKEY: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3APIKEY || '' }}
+          S3APISECRET: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3APISECRET || '' }}
+          S3BUCKET: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3BUCKET || '' }}
         run: |
           set -euo pipefail
-          missing=()
-          required=(S3ENDPOINT S3REGION S3APIKEY S3APISECRET S3BUCKET)
+          # The Shanghai fallback for these branches also collects coverage
+          # without live S3. Keep legacy release branches' requirements.
           case "${GITHUB_BASE_REF:-}" in
-            main|4.2-dev) ;;
-            *) required+=(TEST_S3FS_ALIYUN TEST_S3FS_QCLOUD) ;;
+            main|4.2-dev) echo 'ready=true' >> "$GITHUB_OUTPUT"; exit 0 ;;
           esac
+          missing=()
+          required=(S3ENDPOINT S3REGION S3APIKEY S3APISECRET S3BUCKET TEST_S3FS_ALIYUN TEST_S3FS_QCLOUD)
           for name in "${required[@]}"; do
             if [ -z "${!name:-}" ]; then
               missing+=("${name}")
@@ -163,20 +164,6 @@ jobs:
     # test.
     timeout-minutes: 310
     steps:
-      - name: Checkout the trusted IDC S3 helper
-        if: github.base_ref == 'main' || github.base_ref == '4.2-dev'
-        timeout-minutes: 5
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          repository: matrixorigin/CI
-          ref: ${{ job.workflow_sha }}
-          path: .idc-s3
-          sparse-checkout: scripts/idc_coverage_s3.sh
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Preserve the trusted IDC S3 helper
-        if: github.base_ref == 'main' || github.base_ref == '4.2-dev'
-        run: install -m 0444 .idc-s3/scripts/idc_coverage_s3.sh "$RUNNER_TEMP/idc_coverage_s3.sh"
       - name: Checkout MatrixOne source
         # Low-speed limits apply after connection; proxy CONNECT/TLS stalls
         # can still consume libcurl's 300s connection timeout. The 10m step
@@ -266,11 +253,11 @@ jobs:
           # Embedded-cluster packages run in a second pass on their own (see
           # scripts/run_coverage_ut_phases.sh); this bounds that pass.
           COVERAGE_UT_EMBEDDED_PACKAGE_PARALLELISM: "2"
-          IDC_ENDPOINT: ${{ secrets.S3ENDPOINT }}
-          IDC_REGION: ${{ secrets.S3REGION }}
-          IDC_BUCKET: ${{ secrets.S3BUCKET }}
-          IDC_KEY: ${{ secrets.S3APIKEY }}
-          IDC_SECRET: ${{ secrets.S3APISECRET }}
+          IDC_ENDPOINT: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3ENDPOINT || '' }}
+          IDC_REGION: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3REGION || '' }}
+          IDC_BUCKET: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3BUCKET || '' }}
+          IDC_KEY: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3APIKEY || '' }}
+          IDC_SECRET: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.S3APISECRET || '' }}
           TEST_S3FS_ALIYUN: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.TEST_S3FS_ALIYUN || '' }}
           TEST_S3FS_QCLOUD: ${{ github.base_ref != 'main' && github.base_ref != '4.2-dev' && secrets.TEST_S3FS_QCLOUD || '' }}
           COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS: "900"
@@ -280,8 +267,9 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           case "${GITHUB_BASE_REF:-}" in
             main|4.2-dev)
-              source "$RUNNER_TEMP/idc_coverage_s3.sh"
-              configure_idc_coverage_s3 group-0
+              unset "${!TEST_S3FS_@}" endpoint region apikey apisecret bucket MO_CI_S3_PREFIX
+              unset IDC_ENDPOINT IDC_REGION IDC_KEY IDC_SECRET IDC_BUCKET
+              echo '- Coverage uses local storage fixtures. Real S3 runs in the post-commit workflow.' >> "$GITHUB_STEP_SUMMARY"
               ;;
             *)
               export endpoint="$IDC_ENDPOINT" region="$IDC_REGION" apikey="$IDC_KEY" apisecret="$IDC_SECRET" bucket="$IDC_BUCKET"
@@ -604,9 +592,6 @@ jobs:
           fi
           test -s "${coverage_report}"
           test -s "${coverage_profile}"
-          case "${GITHUB_BASE_REF:-}" in
-            main|4.2-dev) require_idc_coverage_s3_tests "$coverage_report" ;;
-          esac
           phase_start compact_profile
           # -coverpkg repeats instrumented blocks for every test package. The
           # Go helper ORs exact block hits with memory proportional to unique

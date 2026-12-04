@@ -84,43 +84,34 @@ class CSS3CoverageTest(unittest.TestCase):
             self.assertFalse(existing.is_symlink())
             self.assertTrue(go.is_dir())
 
-    def test_runner_selects_only_its_own_storage(self):
-        fields = {"TEST_S3FS_CS": STACKS}
-        fields.update({name: ("shanghai",) for name in
-                       ("IDC_ENDPOINT", "IDC_REGION", "IDC_BUCKET", "IDC_KEY", "IDC_SECRET")})
-        for provider in (*STACKS, "shanghai", "unexpected"):
-            for field, sites in fields.items():
-                with self.subTest(provider=provider, field=field):
-                    expression = re.search(rf"{field}: \$\{{\{{(.*?)\}}\}}", WORKFLOW, re.S)[1]
-                    secret_selector = re.findall(
-                        r"steps\.reader\.outputs\.site == '([^']+)'\s*&&\s*secrets\.(\w+)", expression
-                    )
-                    self.assertEqual(tuple(site for site, _ in secret_selector), sites)
-                    self.assertEqual(expression.count("secrets."), len(secret_selector))
-                    configured = re.sub(r"secrets\.\w+", repr("local-storage"), expression)
-                    selected = (" ".join(configured.split())
-                                .replace("steps.reader.outputs.site", repr(provider))
-                                .replace("&&", " and ").replace("||", " or "))
-                    self.assertEqual(eval(selected, {"__builtins__": {}}),
-                                     "local-storage" if provider in sites else "")
+    def test_native_coverage_does_not_inject_live_storage_secrets(self):
+        for name in ("CS_S3_MTY_CONFIG", "CS_S3_MNL2_CONFIG", "CS_S3_JED_CONFIG",
+                     "CS_S3_RUH_CONFIG", "S3ENDPOINT", "S3REGION", "S3BUCKET", "S3APIKEY", "S3APISECRET"):
+            with self.subTest(name=name):
+                self.assertNotIn("secrets." + name, WORKFLOW)
+        self.assertNotIn("idc_coverage_s3.sh", WORKFLOW)
 
-    def test_runtime_rejects_missing_config_and_isolates_attempts(self):
+    def test_native_runtime_drops_runner_storage_config_for_both_groups(self):
         script = step_script("coverage_ut").split('coverage_profile="', 1)[0]
-        for stack, config, ok in [(s, "opaque-test-value", True) for s in STACKS] + [("jed", "", False)]:
-            for attempt in ("1", "2"):
-                with self.subTest(stack=stack, config=bool(config), attempt=attempt), tempfile.TemporaryDirectory() as directory:
-                    summary = Path(directory) / "summary"
-                    env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=directory,
-                               GITHUB_WORKSPACE=directory, GITHUB_STEP_SUMMARY=str(summary),
-                               GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT=attempt, CS_CACHE_ENV=stack, COVERAGE_SITE=stack, TEST_S3FS_CS=config,
-                               COVERAGE_GROUP="0", GOMAXPROCS="7", COVERAGE_UT_PACKAGE_PARALLELISM="7",
-                               endpoint="legacy", TEST_S3FS_ALIYUN="legacy", TEST_S3FS_QCLOUD="legacy")
-                    result = subprocess.run(["bash", "-c", script + '\ntest -z "${endpoint+x}${TEST_S3FS_ALIYUN+x}${TEST_S3FS_QCLOUD+x}"'],
-                                            env=env, capture_output=True, text=True)
-                    self.assertEqual(result.returncode == 0, ok)
-                    if ok:
-                        self.assertIn(f"ci-ut/123-{attempt}", summary.read_text())
-                        self.assertNotIn(config, summary.read_text() + result.stdout + result.stderr)
+        external = dict(TEST_S3FS_CS="fixture", TEST_S3FS_FUTURE="fixture", TEST_S3FS_QCLOUD="fixture",
+                        endpoint="fixture", region="fixture", apikey="fixture", apisecret="fixture",
+                        bucket="fixture", MO_CI_S3_PREFIX="fixture",
+                        IDC_ENDPOINT="fixture", IDC_REGION="fixture", IDC_BUCKET="fixture",
+                        IDC_KEY="fixture", IDC_SECRET="fixture")
+        for site in (*STACKS, "shanghai"):
+            for group in ("0", "1"):
+                for inherited_env in ({}, external):
+                    with self.subTest(site=site, group=group, inherited=bool(inherited_env)), tempfile.TemporaryDirectory() as t:
+                        summary = Path(t) / "summary"
+                        env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=t, GITHUB_WORKSPACE=t,
+                                   GITHUB_STEP_SUMMARY=str(summary), COVERAGE_SITE=site,
+                                   CS_CACHE_ENV=site, COVERAGE_GROUP=group, **inherited_env)
+                        scrubbed = '\n'.join('test -z "${' + key + '+x}"' for key in external)
+                        result = subprocess.run(["bash", "-c", script + "\n" + scrubbed],
+                                                env=env, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("real S3 runs in the post-commit workflow", summary.read_text())
+                        self.assertNotIn("fixture", result.stdout + result.stderr + summary.read_text())
 
     def test_cs_module_proxy_uses_only_the_published_generation(self):
         script = step_script("coverage_ut").split('coverage_profile="', 1)[0]
@@ -173,59 +164,47 @@ printf "%s\\n" "$GOPROXY"
                 diagnostic = f"::error::Missing provider test configuration: {' '.join(missing)}\n" if missing else ""
                 self.assertEqual(result.stdout, diagnostic)
 
-    def test_shanghai_legacy_coverage_requires_only_idc_s3(self):
-        source = (DIRECTORY / "coverage-ut-pre-cutover.yaml").read_text()
-        script = step_script("check_coverage_secrets", source)
+    def test_legacy_main_and_42_do_not_require_object_storage_secrets(self):
+        legacy = (DIRECTORY / "coverage-ut-pre-cutover.yaml").read_text()
+        script = step_script("check_coverage_secrets", legacy)
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
-            env = dict(PATH=os.environ["PATH"], GITHUB_OUTPUT=str(output), S3ENDPOINT="idc",
-                       S3REGION="test", S3APIKEY="key", S3APISECRET="secret", S3BUCKET="bucket")
-            for branch in ("main", "4.2-dev", "v4.2.8-hotfix"):
-                with self.subTest(branch=branch):
+            env = dict(PATH=os.environ["PATH"], GITHUB_OUTPUT=str(output))
+            provider = dict(S3ENDPOINT="idc", S3REGION="test", S3APIKEY="key", S3APISECRET="secret",
+                            S3BUCKET="bucket", TEST_S3FS_ALIYUN="oss", TEST_S3FS_QCLOUD="cos")
+            for branch, secrets, ready in (
+                ("main", {}, True), ("4.2-dev", {}, True),
+                ("v4.2.8-hotfix", {}, False), ("v4.2.8-hotfix", provider, True),
+                ("v4.2.8-hotfix", {**provider, "S3BUCKET": ""}, False),
+            ):
+                with self.subTest(branch=branch, ready=ready):
                     output.write_text("")
                     subprocess.run(["bash", "-c", script], check=True, capture_output=True,
-                                   env={**env, "GITHUB_BASE_REF": branch})
-                    self.assertEqual(output.read_text(), "ready=true\n" if branch in ("main", "4.2-dev") else "ready=false\n")
-            output.write_text("")
-            subprocess.run(["bash", "-c", script], check=True, capture_output=True,
-                           env={**env, "GITHUB_BASE_REF": "4.2-dev", "S3BUCKET": ""})
-            self.assertEqual(output.read_text(), "ready=false\n")
+                                   env={**env, **secrets, "GITHUB_BASE_REF": branch})
+                    self.assertEqual(output.read_text(), f"ready={str(ready).lower()}\n")
+        for field in ("S3ENDPOINT", "S3REGION", "S3APIKEY", "S3APISECRET", "S3BUCKET"):
+            self.assertIn(f"github.base_ref != '4.2-dev' && secrets.{field} || ''", legacy)
 
-    def test_legacy_and_native_shanghai_coverage_share_the_scoped_fixture(self):
+    def test_shanghai_legacy_uses_local_fixtures_only_for_main_and_42(self):
         legacy = (DIRECTORY / "coverage-ut-pre-cutover.yaml").read_text()
-        self.assertIn('source "$RUNNER_TEMP/idc_coverage_s3.sh"', legacy)
-        self.assertIn('require_idc_coverage_s3_tests "$coverage_report"', legacy)
-        self.assertIn('source "$RUNNER_TEMP/idc_coverage_s3.sh"', WORKFLOW)
-        self.assertLess(WORKFLOW.index("Preserve trusted Coverage helpers"),
-                        WORKFLOW.index("Checkout MatrixOne source"))
-        helper = DIRECTORY.parents[1] / "scripts/idc_coverage_s3.sh"
-        command = 'source "$1"; configure_idc_coverage_s3 group-0; printf "%s\n" "$MO_CI_S3_PREFIX"; ' \
-                  '[[ "$TEST_S3FS_CS" == name=cs,is-minio=true,endpoint=http://idc,* && ! -v IDC_SECRET && ! -v TEST_S3FS_ALIYUN ]]'
-        values = dict(PATH=os.environ["PATH"], IDC_ENDPOINT="http://idc", IDC_REGION="test",
-                      IDC_BUCKET="bucket", IDC_KEY="key", IDC_SECRET="opaque-value", TEST_S3FS_ALIYUN="old",
-                      GITHUB_RUN_ID="12", GITHUB_RUN_ATTEMPT="2")
-        result = subprocess.run(["bash", "-ec", command, "bash", helper],
-                                env=values, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "ci-ut/12-2/group-0\n")
-        result = subprocess.run(["bash", "-ec", command, "bash", helper],
-                                env={**values, "IDC_BUCKET": ""}, capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("opaque-value", result.stdout + result.stderr)
-        with tempfile.TemporaryDirectory() as tmp:
-            report = Path(tmp) / "report.json"
-            tests = ["TestObjectStorages/cs-s3/minio/basic", "TestS3FSFromSpecs/cs-s3/streaming_write"]
-            command = 'source "$1"; require_idc_coverage_s3_tests "$2"'
-            for result_name in ("pass", "skip"):
-                events = [dict(Action="pass" if i == 0 else result_name, Test=name,
-                               Package="github.com/matrixorigin/matrixone/pkg/fileservice")
-                          for i, name in enumerate(tests)]
-                report.write_text("\n".join(map(json.dumps, events)))
-                result = subprocess.run(["bash", "-ec", command, "bash", helper, report],
-                                        capture_output=True, text=True)
-                self.assertEqual(result.returncode == 0, result_name == "pass")
-                if result_name == "skip":
-                    self.assertIn("update the PR branch", result.stdout)
+        self.assertNotIn('idc_coverage_s3.sh', legacy)
+        self.assertNotIn('require_idc_coverage_s3_tests', legacy)
+        script = step_script("coverage_ut", legacy).split('coverage_profile="', 1)[0]
+        external = dict(IDC_ENDPOINT="idc", IDC_REGION="test", IDC_BUCKET="bucket", IDC_KEY="key",
+                        IDC_SECRET="secret", TEST_S3FS_CS="fixture", TEST_S3FS_ALIYUN="oss",
+                        TEST_S3FS_CUSTOM="fixture", MO_CI_S3_PREFIX="legacy")
+        for branch in ("main", "4.2-dev", "v4.2.8-hotfix"):
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as tmp:
+                env = dict(PATH=os.environ["PATH"], GITHUB_WORKSPACE=tmp, GITHUB_STEP_SUMMARY=tmp + "/summary",
+                           GITHUB_BASE_REF=branch, **external)
+                if branch == "v4.2.8-hotfix":
+                    assertions = '\n[[ "$endpoint" == idc && "$TEST_S3FS_ALIYUN" == oss ]]'
+                else:
+                    names = (*external, "endpoint", "region", "apikey", "apisecret", "bucket")
+                    assertions = '\n'.join('test -z "${' + key + '+x}"' for key in names)
+                result = subprocess.run(["bash", "-c", script + "\n" + assertions],
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_oss_cos_check_requires_actual_provider_passes(self):
         script = step_script("test_storage_providers", OSS_COS)
@@ -390,91 +369,24 @@ printf "%s\\n" "$GOPROXY"
                     profile.write_text(corrupt)
                     self.assertNotEqual(collect().returncode, 0)
 
-    def test_smoke_requires_pass_events_and_preserves_safe_failure_details(self):
-        script = step_script("coverage_ut").split("\nphase_start cs_s3_smoke\n", 1)[1]
-        script = script.split("\nphase_name=launch_coverage_suite", 1)[0]
-        script = """set -euo pipefail
-cgo_cflags= cgo_ldflags=
-phase_failure="$RUNNER_TEMP/failure"
-phase_end() { printf 'phase=cs_s3_smoke status=%s\\n' "$1" > "$phase_failure"; }
-""" + script
-        names = ("TestCSStoragePrefixScopedInitialization", "TestObjectStorages/cs-s3/minio/basic",
-                 "TestS3FSFromSpecs/cs-s3/streaming_write")
-        passes = [dict(Action="pass", Test=name) for name in names]
-        fixture_test = "TestS3FSFromSpecs/cs-s3"
-        cleanup_output = ("    object_storage_arguments_test.go:111: "
-                          "CS S3 remove fixture object failed (HTTP 0, code DeadlineExceeded, type *url.Error)\n")
-        cases = (
-            ("success", passes, 0, 0, []),
-            ("missing", passes[:-1], 0, 1, [f"smoke_missing_test_pass={names[-1]}"]),
-            ("assertion", [
-                dict(Action="output", Test=names[1], Output="assertion failed: credential-marker"),
-                dict(Action="fail", Test=names[1]),
-                dict(Action="fail", Test=names[1]),
-                dict(Action="fail", Test="TestObjectStorages/cs-s3/minio"),
-                dict(Action="fail", Test=names[1] + "/credential-marker"),
-                dict(Action="fail", Test="TestCITestS3FixtureSafety"),
-                dict(Action="fail"),
-            ], 7, 7, [f"smoke_failed_test={names[1]}", "smoke_failed_test=TestCITestS3FixtureSafety"]),
-            ("cleanup_deadline", [
-                dict(Action="output", Test=names[-1], Output="PUT credential-marker: context deadline exceeded"),
-                dict(Action="fail", Test=names[-1]),
-                dict(Action="output", Test=fixture_test, Output=cleanup_output),
-                dict(Action="output", Output="panic: test timed out after 5m0s\n"),
-            ], 7, 7, [f"smoke_failed_test={names[-1]}"]),
-            ("streaming_write_timeout", [
-                dict(Action="output", Test=names[-1], Output="    file_service_test.go:943: \n"),
-                dict(Action="output", Test=names[-1], Output="        Error: Received unexpected error:\n"),
-                dict(Action="output", Test=names[-1], Output="                context.deadlineExceededError{} credential-marker\n"),
-                dict(Action="output", Test=names[-1], Output="    file_service_test.go:956: \n"),
-                dict(Action="output", Test=names[-1], Output="        Error: connection refused"),
-                dict(Action="fail", Test=names[-1]),
-            ], 1, 1, [f"smoke_failed_test={names[-1]}", "smoke_location=file_service_test.go:943",
-                      "smoke_signal=deadline_exceeded"]),
-            ("missing_bucket", [dict(Action="output", Test=fixture_test, Output=
-                "CS S3 list fixture prefix failed (HTTP 404, code NoSuchBucket, type minio.ErrorResponse)\n")],
-             7, 7, ["smoke_operation=list_fixture_prefix smoke_http_status=404 smoke_error_code=NoSuchBucket"]),
-            ("go_timeout", [dict(Action="output", Output="panic: test timed out after 5m0s\n")],
-             7, 7, ["smoke_signal=go_test_timeout"]),
-            ("untrusted_output", [
-                dict(Action="output", Test=names[0], Output=cleanup_output),
-                dict(Action="output", Test=fixture_test, Output=cleanup_output.rstrip() + " credential-marker"),
-            ], 7, 7, ["smoke_signal=unknown"]),
-        )
-        for mode, events, go_exit, expected_exit, diagnostics in cases:
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                (root / "coverage_failure.py").symlink_to(DIRECTORY.parents[1] / "scripts/coverage_failure.py")
-                (root / "events").write_text("\n".join(map(json.dumps, events)) + "\n")
-                go = root / "go"
-                go.write_text('#!/bin/sh\ncat "$RUNNER_TEMP/events"\nexit "$TEST_EXIT"\n')
-                go.chmod(0o755)
-                env = dict(PATH=f"{root}:{os.environ['PATH']}", RUNNER_TEMP=directory,
-                           TEST_EXIT=str(go_exit), GITHUB_STEP_SUMMARY=str(root / "summary"))
-                result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
-                self.assertEqual(result.returncode, expected_exit, result.stderr)
-                self.assertNotIn("credential-marker", result.stdout + result.stderr)
-                if diagnostics:
-                    self.assertEqual((root / "failure").read_text().splitlines(),
-                                     [f"phase=cs_s3_smoke status={expected_exit}", *diagnostics])
-                if mode == "missing":
-                    self.assertIn(f"Required CS S3 smoke test did not pass: {names[-1]}", result.stdout)
-                elif expected_exit:
-                    self.assertEqual(result.stdout.splitlines(), ["CS S3 smoke failure", *diagnostics])
-
-    def test_required_s3_tests_cannot_be_missing_skipped_or_failed(self):
+    def test_native_coverage_keeps_profiles_without_live_smoke_or_pass_gates(self):
         script = step_script("coverage_ut")
-        script = 'if [[ "${COVERAGE_GROUP}" == \'0\' ]]; then' + script.split('if [[ "${COVERAGE_GROUP}" == \'0\' ]]; then', 1)[1].split("phase_start compact_profile", 1)[0]
-        names = ("TestObjectStorages/cs-s3/minio/basic", "TestS3FSFromSpecs/cs-s3/streaming_write")
-        for action in ("pass", "skip", "fail", "missing"):
-            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
-                report = Path(directory) / "report.json"
-                report.write_text("\n".join(json.dumps(dict(Action=action if i else "pass", Test=name,
-                                                          Package="github.com/matrixorigin/matrixone/pkg/fileservice"))
-                                           for i, name in enumerate(names) if not (i and action == "missing")))
-                result = subprocess.run(["bash", "-c", script], capture_output=True,
-                                        env=dict(PATH=os.environ["PATH"], coverage_report=str(report), COVERAGE_GROUP="0"))
-                self.assertEqual(result.returncode == 0, action == "pass")
+        self.assertNotIn("cs_s3_smoke", script)
+        self.assertNotIn("TestObjectStorages/cs-s3", script)
+        self.assertNotIn("TestS3FSFromSpecs/cs-s3", script)
+        self.assertIn('test -s "${coverage_report}"', script)
+        self.assertIn('test -s "${coverage_profile}"', script)
+        self.assertIn("phase_start compact_profile", script)
+        self.assertIn("STORAGE_MODE: local-only", WORKFLOW)
+
+    def test_race_ut_keeps_its_existing_storage_setup_without_the_live_s3_migration(self):
+        race = (DIRECTORY / "ci.yaml").read_text()
+        for variable, secret in (("endpoint", "S3ENDPOINT"), ("region", "S3REGION"), ("bucket", "S3BUCKET"),
+                                 ("apikey", "S3APIKEY"), ("apisecret", "S3APISECRET")):
+            with self.subTest(variable=variable):
+                self.assertIn(f'{variable}=${{{{ secrets.{secret} }}}}', race)
+        self.assertNotIn("ut_live_s3", race)
+        self.assertNotIn("RUN_LIVE_S3", race)
 
     def test_skip_manifest_uploaded_for_success_and_failure(self):
         block = WORKFLOW.split("- id: skip_manifest\n", 1)[1].split("- id: upload_coverage_report\n", 1)[0]

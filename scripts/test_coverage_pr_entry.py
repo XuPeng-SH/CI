@@ -488,11 +488,11 @@ class EntryTest(unittest.TestCase):
 
     def test_native_scheduling_preserves_the_measured_test_suite(self):
         worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()
-        # The command, package scope, negative storage checks, execution
-        # budgets and profile compaction are shared by both sites.
+        # The command, package scope, execution budgets and profile compaction
+        # are shared by both sites. Real S3 is covered separately post-commit.
         measured = worker.split('        phase_start discover_packages\n', 1)[1].split('    - name: Print failed coverage UT packages and tests\n', 1)[0]
         self.assertEqual(hashlib.sha256(('        phase_start discover_packages\n' + measured).encode()).hexdigest(),
-                         "e2813ffa075e03860a6afc693aa2940923e2c27f40fd5c57e102eebfa4b31f2b")
+                         "d404810dddde5a4b25f28a15f28c8d467497efa85a4866109516c2626daa2399")
         caller = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
         for output in ("coverage_ready:", "coverage_status:", "ut_group_runs:", "bvt_generation:"):
             self.assertIn(output, caller.split("jobs:\n", 1)[0])
@@ -503,7 +503,8 @@ class EntryTest(unittest.TestCase):
 
     def test_fallback_keeps_the_legacy_body_with_updated_runner_and_storage_policy(self):
         s = (ROOT/".github/workflows/coverage-ut-pre-cutover.yaml").read_text()
-        # Additive output wiring must leave the selected tests and their runner body intact.
+        # Snapshot the legacy body with local-only storage fixtures on main
+        # and 4.2-dev; additive output wiring is excluded from the snapshot.
         for declaration in (
             '      coverage_artifact_id:\n'
             '        description: "Artifact published by the single UT coverage producer"\n'
@@ -525,4 +526,4 @@ class EntryTest(unittest.TestCase):
         b = s.replace(checkout, "repository: ${{ job.workflow_repository }}\n          ref: ${{ job.workflow_sha }}").replace(
             runner, original_runner).encode()
         self.assertEqual(hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest(),
-                         "5432058725db3ffb471a798dd7c2f19ef343390f")
+                         "3e8d6c13a0cb00bc24835c2bb1f9cf200cbacfcf")
