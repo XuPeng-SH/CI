@@ -16,6 +16,7 @@ RELEASE_FIXTURES = {
     "replay": "pkg/embed/firstreplay/cn_first_logtail_reconnect_test.go",
     "admission": "pkg/testutil/clusteradmission/admission.go",
     "intent_linux": "pkg/testutil/clusteradmission/intent_lock_linux.go",
+    "service_admission": "pkg/tests/service/admission_test.go",
 }
 FIXTURE_QUERY = (
     """
