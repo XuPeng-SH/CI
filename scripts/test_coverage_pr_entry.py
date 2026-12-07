@@ -164,7 +164,12 @@ class EntryTest(unittest.TestCase):
             with self.subTest(base=base, head=head, expected=expected), \
                  mock.patch("scripts.coverage_pr_entry.build_opener") as opener:
                 self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = base
-                payload = {"data": {"target": {"object": target}, "source": {"object": head}}}
+                replay = {"mode": 0o100644, "oid": "e"*40}
+                data = {"target": {"object": target}, "source": {"object": head}}
+                if base == RELEASE_BASE:
+                    data["source"] = {"object": dict(head, replay=replay)}
+                    data["current"] = {"object": {"replay": replay}}
+                payload = {"data": data}
                 comparison = {"base_commit": {"sha": "c"*40}, "merge_base_commit": {"sha": "b"*40}}
                 opener.return_value.open.side_effect = [github_response(comparison), github_response(payload)]
                 verify = lambda source, sha: matches_target_fixture(source, sha, base, "fixture-only")
@@ -174,7 +179,41 @@ class EntryTest(unittest.TestCase):
                 self.assertEqual(compare.full_url,
                                  f"https://api.github.com/repos/{PROJECT}/compare/{base}...{'a'*40}?page=2&per_page=1")
                 self.assertEqual(json.loads(fixture.data)["variables"],
-                                 {"ancestor": "b"*40, "owner": "example", "name": "matrixone", "head": "a"*40})
+                                 {"ancestor": "b"*40, "base": ("c" if base == RELEASE_BASE else "b")*40,
+                                  "owner": "example", "name": "matrixone", "head": "a"*40,
+                                  "release": base == RELEASE_BASE})
+
+    def test_release_stale_replay_fixture_uses_single_slot_route(self):
+        self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = RELEASE_BASE
+        files = storage_files()
+        valid = {"mode": 0o100644, "oid": "e"*40}
+        for current, head, expected in (
+                (valid, valid, "cache"),
+                (valid, {"mode": 0o100644, "oid": "f"*40}, "legacy"),
+                (valid, {"mode": 0o120000, "oid": "e"*40}, "legacy"),
+                (valid, None, "legacy"),
+                (None, valid, "legacy"),
+                ({"mode": 0o120000, "oid": "e"*40}, valid, "legacy"),
+                ({"mode": 0o100644, "oid": "invalid"}, valid, "legacy")):
+            with self.subTest(current=current, head=head), mock.patch("scripts.coverage_pr_entry.build_opener") as opener:
+                comparison = {"base_commit": {"sha": "c"*40}, "merge_base_commit": {"sha": "b"*40}}
+                payload = {"data": {"target": {"object": files},
+                                    "source": {"object": dict(files, replay=head)},
+                                    "current": {"object": {"replay": current}}}}
+                opener.return_value.open.side_effect = [github_response(comparison), github_response(payload)]
+                verify = lambda source, sha: matches_target_fixture(source, sha, RELEASE_BASE, "fixture-only")
+                result = route(RELEASE_CALLER, self.event, self.pr, 204, verify, enable_4_2_dev=True)
+                self.assertEqual(result["route"], expected)
+
+    def test_release_missing_current_base_uses_single_slot_route(self):
+        self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = RELEASE_BASE
+        for current in (None, {}, {"sha": "invalid"}):
+            with self.subTest(current=current), mock.patch("scripts.coverage_pr_entry.build_opener") as opener:
+                comparison = {"base_commit": current, "merge_base_commit": {"sha": "b"*40}}
+                opener.return_value.open.return_value = github_response(comparison)
+                verify = lambda source, sha: matches_target_fixture(source, sha, RELEASE_BASE, "fixture-only")
+                result = route(RELEASE_CALLER, self.event, self.pr, 204, verify, enable_4_2_dev=True)
+                self.assertEqual(result["route"], "legacy")
 
     def test_fixture_transport_errors_keep_legacy_route(self):
         verify = lambda source, sha: matches_target_fixture(source, sha, "main", "fixture-only")
@@ -211,9 +250,9 @@ class EntryTest(unittest.TestCase):
 
     def test_coverage_command_passes_admission_to_the_driver(self):
         keys = ("MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", "MO_TEST_CLUSTER_ADMISSION_SLOTS")
-        for name, driver in (
-            ("coverage-worker.yaml", "run_measured_coverage_packages.py"),
-            ("coverage-ut-pre-cutover.yaml", "run_coverage_ut_phases.sh"),
+        for name, driver, slots in (
+            ("coverage-worker.yaml", "run_measured_coverage_packages.py", "2"),
+            ("coverage-ut-pre-cutover.yaml", "run_coverage_ut_phases.sh", "1"),
         ):
             workflow = (ROOT / ".github" / "workflows" / name).read_text()
             header = workflow.split("- id: coverage_ut\n", 1)[1].split("run: |\n", 1)[0]
@@ -222,7 +261,7 @@ class EntryTest(unittest.TestCase):
                 match = re.search(rf"(?m)^[ \t]+{key}:[ \t]*['\"]([^'\"]+)['\"][ \t]*$", header)
                 self.assertIsNotNone(match, f"{name}: missing {key}")
                 values[key] = match.group(1)
-            self.assertEqual(values, dict.fromkeys(keys, "2"))
+            self.assertEqual(values, {keys[0]: "2", keys[1]: slots})
             script = step_script("coverage_ut", workflow)
             prefix = 'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py"'
             launch = script.split(prefix, 1)[1].split(" &\n", 1)[0]
@@ -623,4 +662,4 @@ class EntryTest(unittest.TestCase):
         b = s.replace(checkout, "repository: ${{ job.workflow_repository }}\n          ref: ${{ job.workflow_sha }}").replace(
             runner, original_runner).encode()
         self.assertEqual(hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest(),
-                         "79be4978cdeb87ce70dc1d14456cdae851a161b1")
+                         "017184f772bada696b7a1a97fe475a2262bd1d60")

@@ -264,8 +264,8 @@ jobs:
           # Bound cross-process admission; 4.2-dev slots are reentrant within
           # a process and can therefore contain more than one cluster.
           MO_TEST_CLUSTER_ADMISSION_POOL_SIZE: "2"
-          # MatrixOne 4.2-dev reads SLOTS instead of POOL_SIZE.
-          MO_TEST_CLUSTER_ADMISSION_SLOTS: "2"
+          # Legacy sources may predate 4.2's exclusive replay admission.
+          MO_TEST_CLUSTER_ADMISSION_SLOTS: "1"
           COVERAGE_UT_PACKAGE_PARALLELISM: "8"
           # Bound the embedded pass when package classification succeeds;
           # otherwise the helper runs all packages together at parallelism 8.

@@ -12,13 +12,19 @@ ENTRY = PROJECT + "/.github/workflows/entrypoint.yaml@refs/heads/main"
 RELEASE_BASE = "4.2-dev"
 RELEASE_ENTRY = PROJECT + f"/.github/workflows/entrypoint.yaml@refs/heads/{RELEASE_BASE}"
 S3_TESTS = ("cs_s3_fixture_test", "object_storage_arguments_test", "object_storage_test", "s3_fs_test")
+REPLAY_TEST = "pkg/embed/firstreplay/cn_first_logtail_reconnect_test.go"
 FIXTURE_QUERY = """
-query($ancestor: GitObjectID!, $owner: String!, $name: String!, $head: GitObjectID!) {
+query($ancestor: GitObjectID!, $base: GitObjectID!, $owner: String!, $name: String!, $head: GitObjectID!, $release: Boolean!) {
   target: repository(owner: "matrixorigin", name: "matrixone") { object(oid: $ancestor) { ...Fixture } }
-  source: repository(owner: $owner, name: $name) { object(oid: $head) { ...Fixture } }
+  source: repository(owner: $owner, name: $name) { object(oid: $head) { ...Fixture ...ReplayFixture @include(if: $release) } }
+  current: repository(owner: "matrixorigin", name: "matrixone") @include(if: $release) { object(oid: $base) { ...ReplayFixture } }
 }
 fragment Fixture on Commit {
-""" + "\n".join(f'  {name}: file(path: "pkg/fileservice/{name}.go") {{ mode oid }}' for name in S3_TESTS) + "\n}"
+""" + "\n".join(f'  {name}: file(path: "pkg/fileservice/{name}.go") {{ mode oid }}' for name in S3_TESTS) + f'''
+}}
+fragment ReplayFixture on Commit {{
+  replay: file(path: "{REPLAY_TEST}") {{ mode oid }}
+}}'''
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -52,8 +58,12 @@ def matches_target_fixture(source, sha, base, token):
         ancestor = comparison["merge_base_commit"]["sha"]
         if not re.fullmatch(r"[0-9a-f]{40}", ancestor):
             raise ValueError("invalid merge base")
+        current_base = comparison["base_commit"]["sha"] if base == RELEASE_BASE else ancestor
+        if not re.fullmatch(r"[0-9a-f]{40}", current_base):
+            raise ValueError("invalid current base")
         owner, repo = source.split("/")
-        variables = {"ancestor": ancestor, "owner": owner, "name": repo, "head": sha}
+        variables = {"ancestor": ancestor, "base": current_base, "owner": owner, "name": repo, "head": sha,
+                     "release": base == RELEASE_BASE}
         result = github_json("graphql", token, {"query": FIXTURE_QUERY, "variables": variables})
         if "errors" in result:
             raise ValueError("incomplete fixture query")
@@ -65,9 +75,15 @@ def matches_target_fixture(source, sha, base, token):
                 print(f"::notice::Using Shanghai Coverage. pkg/fileservice/{name}.go is missing or differs "
                       f"from the merge base with {base} ({ancestor[:12]}).")
                 return False
+        if base == RELEASE_BASE:
+            expected = regular_blob(result["data"]["current"]["object"]["replay"])
+            if not expected or not re.fullmatch(r"[0-9a-f]{40}", expected) or regular_blob(head["replay"]) != expected:
+                print(f"::notice::Using Shanghai Coverage. {REPLAY_TEST} is missing or differs from "
+                      f"the current {base} base ({current_base[:12]}).")
+                return False
         return True
     except (OSError, HTTPException, ValueError, KeyError, TypeError):
-        print(f"::notice::Using Shanghai Coverage. GitHub could not verify the S3 test files against {PROJECT}@{base}.")
+        print(f"::notice::Using Shanghai Coverage. GitHub could not verify the Coverage fixtures against {PROJECT}@{base}.")
         return False
 
 
