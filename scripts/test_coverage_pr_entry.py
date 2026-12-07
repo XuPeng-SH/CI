@@ -4,7 +4,7 @@ import hashlib
 from http.client import IncompleteRead, RemoteDisconnected
 import json
 import os
-import shutil
+import re
 import subprocess
 import textwrap
 from pathlib import Path
@@ -209,65 +209,66 @@ class EntryTest(unittest.TestCase):
                 opener.return_value.open.side_effect = [github_response(ancestor), fixture]
                 self.assertFalse(matches_target_fixture("example/matrixone", "a"*40, "main", "fixture-only"))
 
-    def test_coverage_workers_preserve_42_cluster_admission_capacity(self):
-        for name, driver in (
-            ("coverage-worker.yaml", "run_measured_coverage_packages.py"),
-            ("coverage-ut-pre-cutover.yaml", "run_coverage_ut_phases.sh"),
+    def test_coverage_launch_passes_admission_to_the_driver(self):
+        keys = ("MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", "MO_TEST_CLUSTER_ADMISSION_SLOTS")
+        supervisor = (ROOT / "scripts" / "run_coverage_ut.py").read_bytes()
+        blob = b"blob " + str(len(supervisor)).encode() + b"\0" + supervisor
+        # This is the supervisor blob used by both fixed helper checkouts.
+        self.assertEqual(hashlib.sha1(blob).hexdigest(), "f1519dc7899513ad57b9c8bc8f9cf36aebda1671")
+        for name, driver, revision in (
+            ("coverage-worker.yaml", "run_measured_coverage_packages.py",
+             "7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589"),
+            ("coverage-ut-pre-cutover.yaml", "run_coverage_ut_phases.sh", LEGACY_HELPER_SHA),
         ):
-            with self.subTest(workflow=name):
-                workflow = (ROOT / ".github" / "workflows" / name).read_text()
-                header = workflow.split("- id: coverage_ut\n", 1)[1].split("run: |\n", 1)[0]
-                env = header.split("env:\n", 1)[1]
-                for key in ("MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", "MO_TEST_CLUSTER_ADMISSION_SLOTS"):
-                    self.assertRegex(env, rf"(?m)^[ \t]+{key}:[ \t]*['\"]2['\"][ \t]*$")
-                command = step_script("coverage_ut", workflow)
-                launch = command.split('scripts/run_coverage_ut.py"', 1)[1]
-                launch = launch.split("-- env ", 1)[1].split(" &\n", 1)[0]
-                self.assertIn(f"scripts/{driver}", launch)
-
-    @unittest.skipUnless(shutil.which("go"), "Go is required for the Coverage process-boundary test")
-    def test_coverage_supervisor_passes_admission_to_go_test(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "go.mod").write_text("module example.com/coverage-probe\n\ngo 1.23\n")
-            (root / "probe_test.go").write_text(textwrap.dedent('''\
-                package probe
-
-                import (
-                    "os"
-                    "testing"
-                )
-
-                func TestAdmissionEnvironment(t *testing.T) {
-                    for _, name := range []string{"MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", "MO_TEST_CLUSTER_ADMISSION_SLOTS"} {
-                        if got := os.Getenv(name); got != "2" {
-                            t.Fatalf("%s = %q, want 2", name, got)
-                        }
-                    }
-                }
-            '''))
-            env = dict(os.environ, GOFLAGS="", GOPROXY="off", GOTOOLCHAIN="local", GOWORK="off", CGO_ENABLED="0",
-                       MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="2")
-            for key in ("GOCACHEPROG", "GOROOT"):
-                env.pop(key, None)
-            for slots, expected in (("2", "pass"), ("1", "fail")):
-                with self.subTest(slots=slots):
-                    env["MO_TEST_CLUSTER_ADMISSION_SLOTS"] = slots
-                    result = subprocess.run([
-                        sys.executable, str(ROOT / "scripts" / "run_coverage_ut.py"),
-                        "--report", str(root / "report.json"), "--progress", str(root / "progress.txt"),
-                        "--status", str(root / "status.json"), "--timeout-diagnostics", str(root / "timeout.txt"),
-                        "--cwd", str(root), "--timeout-seconds", "90", "--",
-                        "go", "test", "-count=1", "-json", "-v", ".",
-                    ], env=env, capture_output=True, text=True)
-                    report = (root / "report.json").read_text() if (root / "report.json").exists() else ""
-                    self.assertEqual(result.returncode, 0 if expected == "pass" else 1, result.stderr + report)
-                    events = [json.loads(line) for line in report.splitlines()]
-                    self.assertTrue(
-                        any(event.get("Action") == expected and event.get("Test") == "TestAdmissionEnvironment"
-                            for event in events),
-                        report,
-                    )
+            workflow = (ROOT / ".github" / "workflows" / name).read_text()
+            checkout = workflow.split("- name: Checkout CI coverage helper\n", 1)[1].split("path: .ci-workflow", 1)[0]
+            self.assertIn(f"ref: {revision}", checkout)
+            header = workflow.split("- id: coverage_ut\n", 1)[1].split("run: |\n", 1)[0]
+            values = {}
+            for key in keys:
+                match = re.search(rf"(?m)^[ \t]+{key}:[ \t]*['\"]([^'\"]+)['\"][ \t]*$", header)
+                self.assertIsNotNone(match, f"{name}: missing {key}")
+                values[key] = match.group(1)
+            self.assertEqual(values, dict.fromkeys(keys, "2"))
+            script = step_script("coverage_ut", workflow)
+            prefix = 'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py"'
+            launch = prefix + script.split(prefix, 1)[1].split(" &\n", 1)[0]
+            self.assertIn(f"scripts/{driver}", launch)
+            self.assertIn("-- env ", launch)
+            for remove_slot in (False, True):
+                with self.subTest(workflow=name, remove_slot=remove_slot), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    scripts = root / ".ci-workflow" / "scripts"
+                    scripts.mkdir(parents=True)
+                    (scripts / "run_coverage_ut.py").write_bytes(supervisor)
+                    # Capture the environment at the configured driver's entrypoint.
+                    probe = scripts / driver
+                    probe.write_text(textwrap.dedent('''\
+                        #!/usr/bin/env python3
+                        import json, os
+                        keys = ("MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", "MO_TEST_CLUSTER_ADMISSION_SLOTS")
+                        with open(os.environ["ADMISSION_CAPTURE"], "w") as stream:
+                            json.dump({key: os.environ.get(key) for key in keys}, stream)
+                        print('{"Action":"pass","Package":"fixture"}')
+                    '''))
+                    probe.chmod(0o755)
+                    env = dict(os.environ, **values, GITHUB_WORKSPACE=directory,
+                               ADMISSION_CAPTURE=str(root / "capture.json"),
+                               COVERAGE_UT_TEST_TIMEOUT_SECONDS="30", COVERAGE_UT_HEARTBEAT_SECONDS="15",
+                               COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS="60", COVERAGE_UT_PACKAGE_PARALLELISM="2",
+                               COVERAGE_UT_EMBEDDED_PACKAGE_PARALLELISM="2", cgo_cflags="", cgo_ldflags="",
+                               test_scope="./fixture", cover_pkgs="./fixture")
+                    for variable in ("coverage_report", "coverage_progress", "coverage_status", "timeout_diagnostics",
+                                     "phase_timing", "runner_pid_file", "coverage_profile", "scope_file", "embedded_file"):
+                        env[variable] = str(root / variable)
+                    command = launch.replace("-- env ", "-- env -u MO_TEST_CLUSTER_ADMISSION_SLOTS ", 1) if remove_slot else launch
+                    result = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True, timeout=40)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    observed = json.loads((root / "capture.json").read_text())
+                    expected = dict(values)
+                    if remove_slot:
+                        expected[keys[1]] = None
+                    self.assertEqual(observed, expected)
 
     def test_pr_number_does_not_pin_either_group(self):
         for i in range(1, 9):
@@ -631,4 +632,4 @@ class EntryTest(unittest.TestCase):
         b = s.replace(checkout, "repository: ${{ job.workflow_repository }}\n          ref: ${{ job.workflow_sha }}").replace(
             runner, original_runner).encode()
         self.assertEqual(hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest(),
-                         "7332b81e40a8a89cc4faa2ee0b679925264116d6")
+                         "79be4978cdeb87ce70dc1d14456cdae851a161b1")
