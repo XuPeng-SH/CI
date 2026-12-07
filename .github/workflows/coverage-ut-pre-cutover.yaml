@@ -264,6 +264,8 @@ jobs:
           # Bound cross-process cluster overlap without serializing all eight
           # packages on one admission lock. Same-process exclusion is preserved.
           MO_TEST_CLUSTER_ADMISSION_POOL_SIZE: "2"
+          # MatrixOne 4.2-dev reads SLOTS instead of POOL_SIZE.
+          MO_TEST_CLUSTER_ADMISSION_SLOTS: "2"
           COVERAGE_UT_PACKAGE_PARALLELISM: "8"
           # Embedded-cluster packages run in a second pass on their own (see
           # scripts/run_coverage_ut_phases.sh); this bounds that pass.

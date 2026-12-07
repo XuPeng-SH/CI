@@ -101,7 +101,15 @@ if (( ordinary_status > 128 )); then
 fi
 # The cluster admission pool lets this many processes hold a cluster at once;
 # keep it equal to the pass parallelism so every running package can proceed.
+# MatrixOne 4.2-dev reads MO_TEST_CLUSTER_ADMISSION_SLOTS instead and rejects
+# values above four. Export both branch contracts so shared Coverage cannot
+# accidentally serialize 4.2-dev at one slot.
+admission_slots_42=${embedded_parallelism}
+if (( admission_slots_42 > 4 )); then
+  admission_slots_42=4
+fi
 MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${embedded_parallelism}" \
+MO_TEST_CLUSTER_ADMISSION_SLOTS="${admission_slots_42}" \
   run_pass embedded "${embedded_parallelism}" "${embedded_profile}" ${embedded[@]+"${embedded[@]}"}
 embedded_status=$?
 

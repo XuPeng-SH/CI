@@ -208,6 +208,13 @@ class EntryTest(unittest.TestCase):
                 opener.return_value.open.side_effect = [github_response(ancestor), fixture]
                 self.assertFalse(matches_target_fixture("example/matrixone", "a"*40, "main", "fixture-only"))
 
+    def test_coverage_workers_preserve_42_cluster_admission_capacity(self):
+        for name in ("coverage-worker.yaml", "coverage-ut-pre-cutover.yaml"):
+            with self.subTest(workflow=name):
+                workflow = (ROOT / ".github" / "workflows" / name).read_text()
+                self.assertRegex(workflow, r"MO_TEST_CLUSTER_ADMISSION_POOL_SIZE:\s*['\"]2['\"]")
+                self.assertRegex(workflow, r"MO_TEST_CLUSTER_ADMISSION_SLOTS:\s*['\"]2['\"]")
+
     def test_pr_number_does_not_pin_either_group(self):
         for i in range(1, 9):
             self.pr["number"] = self.event["number"] = self.event["pull_request"]["number"] = i
@@ -570,4 +577,4 @@ class EntryTest(unittest.TestCase):
         b = s.replace(checkout, "repository: ${{ job.workflow_repository }}\n          ref: ${{ job.workflow_sha }}").replace(
             runner, original_runner).encode()
         self.assertEqual(hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest(),
-                         "3e8d6c13a0cb00bc24835c2bb1f9cf200cbacfcf")
+                         "57730bd92169d3dbfc2261475376742200f94b1b")
