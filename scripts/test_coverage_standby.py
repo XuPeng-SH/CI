@@ -1979,11 +1979,43 @@ finally:
                      patch.object(s, "one", side_effect=read), \
                      patch.object(s, "artifact", side_effect=[grant, proof]) as artifact:
                     if expected:
-                        s.admit()
+                        self.assertEqual(s.admit(), 1)
                     else:
                         with self.assertRaisesRegex(ValueError, "PR no longer matches authorization"):
                             s.admit()
                     self.assertEqual(artifact.call_args.args[1], s.proof_name(t))
+
+    def test_release_slots_require_the_new_verified_receipt(self):
+        for base, marker, expected in ((RELEASE_BASE, None, 1), (RELEASE_BASE, 2, 2),
+                                       (RELEASE_BASE, "2", 1), (RELEASE_BASE, True, 1),
+                                       ("main", 2, 1)):
+            with self.subTest(base=base, marker=marker):
+                proof = dict(schema=2, allowed="true", verified_membership_http_status=204, pr_number="32922",
+                             author="dev", head_repository=self.src, head_sha=self.sha, base_ref=base)
+                if marker is not None:
+                    proof["release_admission_slots"] = marker
+                pr = dict(number=32922, user={"login": "dev"}, state="open", draft=False,
+                          head={"repo": {"full_name": self.src, "archived": False}, "sha": self.sha},
+                          base={"repo": {"full_name": s.REPO}, "ref": base}, labels=[])
+                with patch.object(s, "admission_artifact", return_value=proof), \
+                     patch.object(s, "required_admission_read", return_value=pr), \
+                     patch.object(s, "parent_meta"), patch.object(s, "admission_remaining"):
+                    self.assertEqual(s._finish_admission(self.t, self.src, self.sha), expected)
+
+    def test_admit_command_exports_selected_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp, "output")
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": s.REPO, "GITHUB_OUTPUT": str(output)}), \
+                 patch.object(s.sys, "argv", ["coverage_standby", "admit"]), patch.object(s, "admit", return_value=2):
+                s.main()
+            self.assertEqual(output.read_text(), "release_admission_slots=2\n")
+            output.unlink()
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": s.REPO, "GITHUB_OUTPUT": str(output)}), \
+                 patch.object(s.sys, "argv", ["coverage_standby", "admit"]), \
+                 patch.object(s, "admit", side_effect=ValueError("revoked")):
+                with self.assertRaisesRegex(ValueError, "revoked"):
+                    s.main()
+            self.assertFalse(output.exists())
 
 
 class Queue(IsolatedActionsTestCase):

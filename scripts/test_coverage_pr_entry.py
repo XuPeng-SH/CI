@@ -256,6 +256,7 @@ class EntryTest(unittest.TestCase):
     def test_coverage_command_passes_admission_to_the_driver(self):
         keys = ("MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", "MO_TEST_CLUSTER_ADMISSION_SLOTS")
         for name, driver, slots in (
+            ("coverage-worker.yaml", "run_measured_coverage_packages.py", "1"),
             ("coverage-worker.yaml", "run_measured_coverage_packages.py", "2"),
             ("coverage-ut-pre-cutover.yaml", "run_coverage_ut_phases.sh", "1"),
         ):
@@ -263,6 +264,10 @@ class EntryTest(unittest.TestCase):
             header = workflow.split("- id: coverage_ut\n", 1)[1].split("run: |\n", 1)[0]
             values = {}
             for key in keys:
+                if key == keys[1] and name == "coverage-worker.yaml":
+                    self.assertIn("MO_TEST_CLUSTER_ADMISSION_SLOTS: ${{ steps.admission.outputs.release_admission_slots || '1' }}", header)
+                    values[key] = slots
+                    continue
                 match = re.search(rf"(?m)^[ \t]+{key}:[ \t]*['\"]([^'\"]+)['\"][ \t]*$", header)
                 self.assertIsNotNone(match, f"{name}: missing {key}")
                 values[key] = match.group(1)
@@ -439,6 +444,29 @@ class EntryTest(unittest.TestCase):
             self.assertEqual(receipt["head_sha"], self.pr["head"]["sha"])
             self.assertEqual(receipt["base_ref"], self.pr["base"]["ref"])
             self.assertEqual(receipt["membership_checks"], checks)
+            self.assertNotIn("release_admission_slots", receipt)
+
+    def test_release_receipt_requires_successful_fixture_verification(self):
+        self.pr["base"]["ref"] = self.event["pull_request"]["base"]["ref"] = RELEASE_BASE
+        client = SimpleNamespace(read=lambda path, token: (200, self.pr), membership=lambda *args: (204, []),
+                                 c=SimpleNamespace(atomic_json=lambda path, obj: path.write_text(json.dumps(obj))))
+        for verified in (True, False):
+            with self.subTest(verified=verified), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root/"event").write_text(json.dumps(self.event))
+                env = dict(zip(("GITHUB_REPOSITORY", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF"), RELEASE_CALLER))
+                env.update(GITHUB_EVENT_PATH=str(root/"event"), GITHUB_OUTPUT=str(root/"outputs"), RUNNER_TEMP=tmp,
+                           CS_PR_METADATA_TOKEN="fixture-only", CS_CACHE_READ_TOKEN="fixture-only",
+                           COVERAGE_ENABLE_4_2_DEV="true")
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.dict(sys.modules, node_cache_real_pr_gate=client), \
+                     mock.patch("scripts.coverage_pr_entry.matches_target_fixture", return_value=verified):
+                    main()
+                path = root/"real-pr-authorization.json"
+                if verified:
+                    self.assertEqual(json.loads(path.read_text())["release_admission_slots"], 2)
+                else:
+                    self.assertFalse(path.exists())
+                    self.assertIn("route=legacy\n", (root/"outputs").read_text())
 
     def test_group_retry_uses_verified_head_and_rechecks_live_authorization(self):
         workflows = ROOT / ".github/workflows"
@@ -552,7 +580,7 @@ class EntryTest(unittest.TestCase):
                 "printf '%s\\n' \"$IMAGE_GO_VERSION\"\n"
             )
             go.chmod(0o755)
-            env = dict(os.environ, GITHUB_OUTPUT=str(root/"outputs"), GITHUB_ENV=str(root/"env"),
+            env = dict(os.environ, GITHUB_OUTPUT=str(root/"outputs"), GITHUB_ENV=str(root/"github-env"),
                        GITHUB_PATH=str(root/"path"), GOROOT="/pvc/go")
             for version, image, image_version, source in (
                 ("1.27.1", True, "go1.26.4", "node"),
@@ -564,7 +592,7 @@ class EntryTest(unittest.TestCase):
             ):
                 with self.subTest(version=version, image=image, image_version=image_version):
                     (root/"go.mod").write_text(f"module example.com/test\n\ngo {version}\n")
-                    for output in ("env", "path", "outputs"):
+                    for output in ("github-env", "path", "outputs"):
                         (root/output).write_text("")
                     subprocess.run(
                         ["bash", "-c", step_script("go_toolchain")], cwd=root, check=True,
@@ -573,7 +601,7 @@ class EntryTest(unittest.TestCase):
                     )
                     self.assertEqual((root/"outputs").read_text(), f"source={source}\n")
                     selected = source == "image"
-                    self.assertEqual((root/"env").read_text(), f"GOROOT={baked}\n" if selected else "")
+                    self.assertEqual((root/"github-env").read_text(), f"GOROOT={baked}\n" if selected else "")
                     self.assertEqual((root/"path").read_text(), f"{baked}/bin\n" if selected else "")
             go = root/"go"
             go.write_text("#!/bin/bash\nset -eu\ntest -z \"${GOROOT+x}\"\necho /official/go\n")
@@ -581,7 +609,7 @@ class EntryTest(unittest.TestCase):
             env["PATH"] = f"{root}:{os.environ['PATH']}"
             subprocess.run(["bash", "-c", textwrap.dedent(exporter.split("run: |\n", 1)[1])],
                            cwd=root, env=env, check=True)
-            self.assertEqual((root/"env").read_text(), "GOROOT=/official/go\n")
+            self.assertEqual((root/"github-env").read_text(), "GOROOT=/official/go\n")
 
     def test_native_scheduling_preserves_the_measured_test_suite(self):
         worker = (ROOT/".github/workflows/coverage-worker.yaml").read_text()

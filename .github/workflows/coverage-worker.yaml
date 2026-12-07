@@ -82,7 +82,8 @@ jobs:
           [[ "mo-standard-$node" == "${CS_CACHE_NODE:-}" && "$CS_CACHE_NODE" == "${CS_CACHE_EXPECTED_NODE:-}" ]] || exit 1
         fi
         echo "site=$site" >> "$GITHUB_OUTPUT"
-    - name: Wait for the exact group's admission before checking out PR code
+    - id: admission
+      name: Wait for the exact group's admission before checking out PR code
       timeout-minutes: 20
       working-directory: .coverage-worker
       env:
@@ -265,8 +266,8 @@ jobs:
         COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS: '60'
         COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS: '4200'
         MO_TEST_CLUSTER_ADMISSION_POOL_SIZE: '2'
-        # MatrixOne 4.2-dev reads SLOTS instead of POOL_SIZE.
-        MO_TEST_CLUSTER_ADMISSION_SLOTS: '2'
+        # Old parent receipts do not prove the 4.2 safety fixtures were checked.
+        MO_TEST_CLUSTER_ADMISSION_SLOTS: ${{ steps.admission.outputs.release_admission_slots || '1' }}
         COVERAGE_UT_PACKAGE_PARALLELISM: '7'
         COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS: '900'
         COVERAGE_UT_CGO_TIMEOUT_SECONDS: '1800'

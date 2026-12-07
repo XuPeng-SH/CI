@@ -175,6 +175,8 @@ def main():
                    "author": pr["user"]["login"], "project_cache_namespace": PROJECT,
                    "verified_membership_http_status": status, "membership_checks": checks,
                    "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+        if base == RELEASE_BASE:
+            receipt["release_admission_slots"] = 2
         approved.c.atomic_json(Path(os.environ["RUNNER_TEMP"]) / "real-pr-authorization.json", receipt)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as f:
         for key, value in result.items():
