@@ -261,8 +261,8 @@ jobs:
           # Parent-shell fallback if the Python runner itself stops making
           # progress after its controlled 60-minute deadline.
           COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS: "4200"
-          # Bound cross-process cluster overlap without serializing all eight
-          # packages on one admission lock. Same-process exclusion is preserved.
+          # Bound cross-process admission; 4.2-dev slots are reentrant within
+          # a process and can therefore contain more than one cluster.
           MO_TEST_CLUSTER_ADMISSION_POOL_SIZE: "2"
           # MatrixOne 4.2-dev reads SLOTS instead of POOL_SIZE.
           MO_TEST_CLUSTER_ADMISSION_SLOTS: "2"

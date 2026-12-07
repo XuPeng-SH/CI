@@ -27,11 +27,11 @@ for (( i=0; i<${#args[@]}; i++ )); do
     *) packages+=("${args[i]}") ;;
   esac
 done
-python3 - "$GO_LOG" "${parallel}" "${MO_TEST_CLUSTER_ADMISSION_POOL_SIZE:-}" "${MO_TEST_CLUSTER_ADMISSION_SLOTS:-}" "$*" "${packages[@]}" <<'PY'
+python3 - "$GO_LOG" "${parallel}" "${MO_TEST_CLUSTER_ADMISSION_POOL_SIZE:-}" "$*" "${packages[@]}" <<'PY'
 import json, sys
-log, parallel, pool, slots_42, argv, *packages = sys.argv[1:]
+log, parallel, pool, argv, *packages = sys.argv[1:]
 with open(log, "a") as out:
-    out.write(json.dumps({"parallel": parallel, "pool": pool, "slots_42": slots_42, "argv": argv, "packages": packages}) + "\n")
+    out.write(json.dumps({"parallel": parallel, "pool": pool, "argv": argv, "packages": packages}) + "\n")
 PY
 printf 'mode: set\n' > "${profile}"
 printf 'warning: no packages being tested depend on matches for pattern x/unused\n' >&2
@@ -67,7 +67,7 @@ class RunCoverageUTPhasesTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def run_phases(self, scope, embedded, fail_status="", embedded_parallelism="2"):
+    def run_phases(self, scope, embedded, fail_status=""):
         scope_file = self.tmp / "scope.txt"
         scope_file.write_text("".join(f"{p}\n" for p in scope) + "\n")
         embedded_file = self.tmp / "embedded.txt"
@@ -75,14 +75,13 @@ class RunCoverageUTPhasesTest(unittest.TestCase):
         env = os.environ.copy()
         env.update({"PATH": self.path, "GO_LOG": str(self.log), "FAIL_STATUS": fail_status})
         env.pop("MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", None)
-        env.pop("MO_TEST_CLUSTER_ADMISSION_SLOTS", None)
         return subprocess.run(
             [
                 "bash", str(SCRIPT),
                 "--profile", str(self.profile),
                 "--phase-timing", str(self.timing),
                 "--parallelism", "8",
-                "--embedded-parallelism", embedded_parallelism,
+                "--embedded-parallelism", "2",
                 "--scope", str(scope_file),
                 "--embedded", str(embedded_file),
                 "--", "-json", "-covermode=set", "-coverpkg=a,b",
@@ -104,10 +103,8 @@ class RunCoverageUTPhasesTest(unittest.TestCase):
         calls = self.calls()
         self.assertEqual([c["packages"] for c in calls], [["a", "b"], ["emb1", "emb2"]])
         self.assertEqual([c["parallel"] for c in calls], ["8", "2"])
-        # Only the embedded pass gets either admission contract. The 4.2-dev
-        # variable keeps that branch at the same two-slot capacity.
+        # Only the embedded pass gets the cluster admission pool.
         self.assertEqual([c["pool"] for c in calls], ["", "2"])
-        self.assertEqual([c["slots_42"] for c in calls], ["", "2"])
         for call in calls:
             self.assertIn("-covermode=set -coverpkg=a,b", call["argv"])
         # stdout is the JSON report: nothing but go test events.
@@ -124,14 +121,6 @@ class RunCoverageUTPhasesTest(unittest.TestCase):
         timing = self.timing.read_text()
         self.assertIn("phase=coverage_ut_ordinary status=0", timing)
         self.assertIn("phase=coverage_ut_embedded status=0", timing)
-
-    def test_42_admission_slots_are_capped_without_limiting_the_main_pool(self) -> None:
-        result = self.run_phases(["emb"], ["emb"], embedded_parallelism="6")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        call = self.calls()[0]
-        self.assertEqual(call["parallel"], "6")
-        self.assertEqual(call["pool"], "6")
-        self.assertEqual(call["slots_42"], "4")
 
     def test_no_embedded_packages_is_one_pass(self) -> None:
         # A skipped pass must not contribute an old file from a prior run.

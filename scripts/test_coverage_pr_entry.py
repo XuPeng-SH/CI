@@ -4,6 +4,7 @@ import hashlib
 from http.client import IncompleteRead, RemoteDisconnected
 import json
 import os
+import shutil
 import subprocess
 import textwrap
 from pathlib import Path
@@ -209,11 +210,64 @@ class EntryTest(unittest.TestCase):
                 self.assertFalse(matches_target_fixture("example/matrixone", "a"*40, "main", "fixture-only"))
 
     def test_coverage_workers_preserve_42_cluster_admission_capacity(self):
-        for name in ("coverage-worker.yaml", "coverage-ut-pre-cutover.yaml"):
+        for name, driver in (
+            ("coverage-worker.yaml", "run_measured_coverage_packages.py"),
+            ("coverage-ut-pre-cutover.yaml", "run_coverage_ut_phases.sh"),
+        ):
             with self.subTest(workflow=name):
                 workflow = (ROOT / ".github" / "workflows" / name).read_text()
-                self.assertRegex(workflow, r"MO_TEST_CLUSTER_ADMISSION_POOL_SIZE:\s*['\"]2['\"]")
-                self.assertRegex(workflow, r"MO_TEST_CLUSTER_ADMISSION_SLOTS:\s*['\"]2['\"]")
+                header = workflow.split("- id: coverage_ut\n", 1)[1].split("run: |\n", 1)[0]
+                env = header.split("env:\n", 1)[1]
+                for key in ("MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", "MO_TEST_CLUSTER_ADMISSION_SLOTS"):
+                    self.assertRegex(env, rf"(?m)^[ \t]+{key}:[ \t]*['\"]2['\"][ \t]*$")
+                command = step_script("coverage_ut", workflow)
+                launch = command.split('scripts/run_coverage_ut.py"', 1)[1]
+                launch = launch.split("-- env ", 1)[1].split(" &\n", 1)[0]
+                self.assertIn(f"scripts/{driver}", launch)
+
+    @unittest.skipUnless(shutil.which("go"), "Go is required for the Coverage process-boundary test")
+    def test_coverage_supervisor_passes_admission_to_go_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "go.mod").write_text("module example.com/coverage-probe\n\ngo 1.23\n")
+            (root / "probe_test.go").write_text(textwrap.dedent('''\
+                package probe
+
+                import (
+                    "os"
+                    "testing"
+                )
+
+                func TestAdmissionEnvironment(t *testing.T) {
+                    for _, name := range []string{"MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", "MO_TEST_CLUSTER_ADMISSION_SLOTS"} {
+                        if got := os.Getenv(name); got != "2" {
+                            t.Fatalf("%s = %q, want 2", name, got)
+                        }
+                    }
+                }
+            '''))
+            env = dict(os.environ, GOFLAGS="", GOPROXY="off", GOTOOLCHAIN="local", GOWORK="off", CGO_ENABLED="0",
+                       MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="2")
+            for key in ("GOCACHEPROG", "GOROOT"):
+                env.pop(key, None)
+            for slots, expected in (("2", "pass"), ("1", "fail")):
+                with self.subTest(slots=slots):
+                    env["MO_TEST_CLUSTER_ADMISSION_SLOTS"] = slots
+                    result = subprocess.run([
+                        sys.executable, str(ROOT / "scripts" / "run_coverage_ut.py"),
+                        "--report", str(root / "report.json"), "--progress", str(root / "progress.txt"),
+                        "--status", str(root / "status.json"), "--timeout-diagnostics", str(root / "timeout.txt"),
+                        "--cwd", str(root), "--timeout-seconds", "90", "--",
+                        "go", "test", "-count=1", "-json", "-v", ".",
+                    ], env=env, capture_output=True, text=True)
+                    report = (root / "report.json").read_text() if (root / "report.json").exists() else ""
+                    self.assertEqual(result.returncode, 0 if expected == "pass" else 1, result.stderr + report)
+                    events = [json.loads(line) for line in report.splitlines()]
+                    self.assertTrue(
+                        any(event.get("Action") == expected and event.get("Test") == "TestAdmissionEnvironment"
+                            for event in events),
+                        report,
+                    )
 
     def test_pr_number_does_not_pin_either_group(self):
         for i in range(1, 9):
@@ -577,4 +631,4 @@ class EntryTest(unittest.TestCase):
         b = s.replace(checkout, "repository: ${{ job.workflow_repository }}\n          ref: ${{ job.workflow_sha }}").replace(
             runner, original_runner).encode()
         self.assertEqual(hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest(),
-                         "57730bd92169d3dbfc2261475376742200f94b1b")
+                         "7332b81e40a8a89cc4faa2ee0b679925264116d6")
