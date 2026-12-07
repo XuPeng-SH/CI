@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 from scripts.coverage_pr_entry import (
-    ENTRY, PROJECT, RELEASE_BASE, RELEASE_ENTRY, main, matches_target_fixture, route,
+    ENTRY, PROJECT, RELEASE_BASE, RELEASE_ENTRY, RELEASE_FIXTURES, main, matches_target_fixture, route,
 )
 from scripts.test_cs_s3_coverage import step_script
 
@@ -164,11 +164,11 @@ class EntryTest(unittest.TestCase):
             with self.subTest(base=base, head=head, expected=expected), \
                  mock.patch("scripts.coverage_pr_entry.build_opener") as opener:
                 self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = base
-                replay = {"mode": 0o100644, "oid": "e"*40}
+                fixtures = {name: {"mode": 0o100644, "oid": "e"*40} for name in RELEASE_FIXTURES}
                 data = {"target": {"object": target}, "source": {"object": head}}
                 if base == RELEASE_BASE:
-                    data["source"] = {"object": dict(head, replay=replay)}
-                    data["current"] = {"object": {"replay": replay}}
+                    data["source"] = {"object": dict(head, **fixtures)}
+                    data["current"] = {"object": fixtures}
                 payload = {"data": data}
                 comparison = {"base_commit": {"sha": "c"*40}, "merge_base_commit": {"sha": "b"*40}}
                 opener.return_value.open.side_effect = [github_response(comparison), github_response(payload)]
@@ -183,27 +183,32 @@ class EntryTest(unittest.TestCase):
                                   "owner": "example", "name": "matrixone", "head": "a"*40,
                                   "release": base == RELEASE_BASE})
 
-    def test_release_stale_replay_fixture_uses_single_slot_route(self):
+    def test_release_stale_admission_fixtures_use_single_slot_route(self):
         self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = RELEASE_BASE
         files = storage_files()
         valid = {"mode": 0o100644, "oid": "e"*40}
-        for current, head, expected in (
-                (valid, valid, "cache"),
-                (valid, {"mode": 0o100644, "oid": "f"*40}, "legacy"),
-                (valid, {"mode": 0o120000, "oid": "e"*40}, "legacy"),
-                (valid, None, "legacy"),
-                (None, valid, "legacy"),
-                ({"mode": 0o120000, "oid": "e"*40}, valid, "legacy"),
-                ({"mode": 0o100644, "oid": "invalid"}, valid, "legacy")):
-            with self.subTest(current=current, head=head), mock.patch("scripts.coverage_pr_entry.build_opener") as opener:
-                comparison = {"base_commit": {"sha": "c"*40}, "merge_base_commit": {"sha": "b"*40}}
-                payload = {"data": {"target": {"object": files},
-                                    "source": {"object": dict(files, replay=head)},
-                                    "current": {"object": {"replay": current}}}}
-                opener.return_value.open.side_effect = [github_response(comparison), github_response(payload)]
-                verify = lambda source, sha: matches_target_fixture(source, sha, RELEASE_BASE, "fixture-only")
-                result = route(RELEASE_CALLER, self.event, self.pr, 204, verify, enable_4_2_dev=True)
-                self.assertEqual(result["route"], expected)
+        fixtures = {name: valid for name in RELEASE_FIXTURES}
+        cases = (
+            (valid, valid, "cache"),
+            (valid, {"mode": 0o100644, "oid": "f"*40}, "legacy"),
+            (valid, {"mode": 0o120000, "oid": "e"*40}, "legacy"),
+            (valid, None, "legacy"),
+            (None, valid, "legacy"),
+            ({"mode": 0o120000, "oid": "e"*40}, valid, "legacy"),
+            ({"mode": 0o100644, "oid": "invalid"}, valid, "legacy"),
+        )
+        for name in RELEASE_FIXTURES:
+            for current, head, expected in cases:
+                with self.subTest(name=name, current=current, head=head), \
+                     mock.patch("scripts.coverage_pr_entry.build_opener") as opener:
+                    comparison = {"base_commit": {"sha": "c"*40}, "merge_base_commit": {"sha": "b"*40}}
+                    payload = {"data": {"target": {"object": files},
+                                        "source": {"object": {**files, **fixtures, name: head}},
+                                        "current": {"object": {**fixtures, name: current}}}}
+                    opener.return_value.open.side_effect = [github_response(comparison), github_response(payload)]
+                    verify = lambda source, sha: matches_target_fixture(source, sha, RELEASE_BASE, "fixture-only")
+                    result = route(RELEASE_CALLER, self.event, self.pr, 204, verify, enable_4_2_dev=True)
+                    self.assertEqual(result["route"], expected)
 
     def test_release_missing_current_base_uses_single_slot_route(self):
         self.event["pull_request"]["base"]["ref"] = self.pr["base"]["ref"] = RELEASE_BASE

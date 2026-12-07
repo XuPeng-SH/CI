@@ -12,19 +12,25 @@ ENTRY = PROJECT + "/.github/workflows/entrypoint.yaml@refs/heads/main"
 RELEASE_BASE = "4.2-dev"
 RELEASE_ENTRY = PROJECT + f"/.github/workflows/entrypoint.yaml@refs/heads/{RELEASE_BASE}"
 S3_TESTS = ("cs_s3_fixture_test", "object_storage_arguments_test", "object_storage_test", "s3_fs_test")
-REPLAY_TEST = "pkg/embed/firstreplay/cn_first_logtail_reconnect_test.go"
-FIXTURE_QUERY = """
+RELEASE_FIXTURES = {
+    "replay": "pkg/embed/firstreplay/cn_first_logtail_reconnect_test.go",
+    "admission": "pkg/testutil/clusteradmission/admission.go",
+    "intent_linux": "pkg/testutil/clusteradmission/intent_lock_linux.go",
+}
+FIXTURE_QUERY = (
+    """
 query($ancestor: GitObjectID!, $base: GitObjectID!, $owner: String!, $name: String!, $head: GitObjectID!, $release: Boolean!) {
   target: repository(owner: "matrixorigin", name: "matrixone") { object(oid: $ancestor) { ...Fixture } }
-  source: repository(owner: $owner, name: $name) { object(oid: $head) { ...Fixture ...ReplayFixture @include(if: $release) } }
-  current: repository(owner: "matrixorigin", name: "matrixone") @include(if: $release) { object(oid: $base) { ...ReplayFixture } }
+  source: repository(owner: $owner, name: $name) { object(oid: $head) { ...Fixture ...ReleaseFixture @include(if: $release) } }
+  current: repository(owner: "matrixorigin", name: "matrixone") @include(if: $release) { object(oid: $base) { ...ReleaseFixture } }
 }
 fragment Fixture on Commit {
-""" + "\n".join(f'  {name}: file(path: "pkg/fileservice/{name}.go") {{ mode oid }}' for name in S3_TESTS) + f'''
-}}
-fragment ReplayFixture on Commit {{
-  replay: file(path: "{REPLAY_TEST}") {{ mode oid }}
-}}'''
+"""
+    + "\n".join(f'  {name}: file(path: "pkg/fileservice/{name}.go") {{ mode oid }}' for name in S3_TESTS)
+    + "\n}\nfragment ReleaseFixture on Commit {\n"
+    + "\n".join(f'  {name}: file(path: "{path}") {{ mode oid }}' for name, path in RELEASE_FIXTURES.items())
+    + "\n}"
+)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -76,11 +82,15 @@ def matches_target_fixture(source, sha, base, token):
                       f"from the merge base with {base} ({ancestor[:12]}).")
                 return False
         if base == RELEASE_BASE:
-            expected = regular_blob(result["data"]["current"]["object"]["replay"])
-            if not expected or not re.fullmatch(r"[0-9a-f]{40}", expected) or regular_blob(head["replay"]) != expected:
-                print(f"::notice::Using Shanghai Coverage. {REPLAY_TEST} is missing or differs from "
-                      f"the current {base} base ({current_base[:12]}).")
-                return False
+            # A missing current-base file keeps all release heads on the
+            # single-slot route until the required admission fix is merged.
+            current = result["data"]["current"]["object"]
+            for name, path in RELEASE_FIXTURES.items():
+                expected = regular_blob(current[name])
+                if not expected or not re.fullmatch(r"[0-9a-f]{40}", expected) or regular_blob(head[name]) != expected:
+                    print(f"::notice::Using Shanghai Coverage. {path} is missing or differs from "
+                          f"the current {base} base ({current_base[:12]}).")
+                    return False
         return True
     except (OSError, HTTPException, ValueError, KeyError, TypeError):
         print(f"::notice::Using Shanghai Coverage. GitHub could not verify the Coverage fixtures against {PROJECT}@{base}.")
