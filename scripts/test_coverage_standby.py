@@ -1961,6 +1961,8 @@ finally:
                              author="dev", head_repository=self.src, head_sha=self.sha)
                 if authorized is not None:
                     proof["base_ref"] = authorized
+                if expected and authorized == RELEASE_BASE and not draft:
+                    proof["release_admission_slots"] = 2
                 pr = dict(number=32922, user={"login": "dev"},
                           head={"repo": {"full_name": self.src, "archived": False}, "sha": self.sha},
                           state="open", draft=draft, base={"repo": {"full_name": s.REPO}, "ref": live},
@@ -1979,7 +1981,7 @@ finally:
                      patch.object(s, "one", side_effect=read), \
                      patch.object(s, "artifact", side_effect=[grant, proof]) as artifact:
                     if expected:
-                        self.assertEqual(s.admit(), 1)
+                        self.assertEqual(s.admit(), proof.get("release_admission_slots", 1))
                     else:
                         with self.assertRaisesRegex(ValueError, "PR no longer matches authorization"):
                             s.admit()
