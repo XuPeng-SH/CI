@@ -269,6 +269,7 @@ def identity_title(r, m, *, jobs=None):
 PARENT_POLLS = 13
 PARENT_POLL_SECONDS = 5
 # Job step names are part of the GitHub API's selector metadata.
+RESERVE_STEP = "Reserve a runner with bounded reassignment"
 GRANT_STEP = "Release exactly one worker"
 WAIT_STEP = "Wait for selected group, including its UT result"
 REVOKE_STEP = "Cancel the selected worker if the selector stops"
@@ -288,8 +289,8 @@ def parent_identity(t, p):
         check(actual == value, f"parent {t['parent']} identity mismatch: {field}")
 
 
-def selector_job(t, *, include_not_granted=False):
-    """Find the exact group's selector, including an aborted grant if requested."""
+def selector_job(t):
+    """Find the exact group's selector from its indexed control steps."""
     page = 1
     matches = []
     while True:
@@ -299,12 +300,11 @@ def selector_job(t, *, include_not_granted=False):
         admission_remaining()
         jobs = data["jobs"]
         for job in jobs:
-            # The matrix group and grant step identify the selector even if
-            # its display name changes.
+            # GitHub may omit steps that have not started yet. The group and
+            # its indexed control steps identify the selector throughout its run.
             names = job["name"].split(" / ")
             if (len(names) >= 2 and names[-2] == f"Route Coverage group {t['group']}"
-                    and any(step["name"] == GRANT_STEP
-                            and (include_not_granted or step.get("conclusion") in (None, "success"))
+                    and any(step["name"] in (RESERVE_STEP, GRANT_STEP, WAIT_STEP, REVOKE_STEP)
                             for step in (job.get("steps") or []))):
                 check(job["run_id"] == t["parent"] and job["run_attempt"] == t["attempt"],
                       "selector identity mismatch")
@@ -316,63 +316,87 @@ def selector_job(t, *, include_not_granted=False):
     return matches[0] if matches else None
 
 
-def reject_stopped_selector(t, selector):
-    """Reject only definite termination of this exact group's selector."""
+def selector_stop_reason(selector):
+    """Return only definite termination evidence from the selector."""
     if not selector:
         return
     if selector.get("status") == "completed":
         conclusion = selector.get("conclusion")
         if conclusion in ("success", "failure", "neutral", "cancelled", "timed_out", "skipped",
                           "action_required", "startup_failure", "stale"):
-            raise ValueError(f"parent {t['parent']} attempt {t['attempt']} group {t['group']} "
-                             f"selector completed ({conclusion}) before worker admission; no PR code executed")
+            return f"completed ({conclusion})"
     for step in selector.get("steps") or []:
         if not isinstance(step, dict):
             continue
-        if ((step.get("name") == REVOKE_STEP and step.get("status") in ("in_progress", "completed")
-             and step.get("conclusion") != "skipped")
+        if ((step.get("name") == REVOKE_STEP and
+             (step.get("status") == "in_progress" or (step.get("status") == "completed"
+              and step.get("conclusion") not in (None, "skipped"))))
                 or (step.get("status") == "completed" and step.get("conclusion") in
-                    ("failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"))):
-            raise ValueError(f"parent {t['parent']} attempt {t['attempt']} group {t['group']} "
-                             "selector is stopping before worker admission; no PR code executed")
+                    ("failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"))
+                or (step.get("name") in (GRANT_STEP, WAIT_STEP) and step.get("status") == "completed"
+                    and step.get("conclusion") == "skipped")):
+            return "is stopping"
+
+
+def reject_stopped_selector(t, selector):
+    """Reject only definite termination of this exact group's selector."""
+    if reason := selector_stop_reason(selector):
+        raise ValueError(f"parent {t['parent']} attempt {t['attempt']} group {t['group']} "
+                         f"selector {reason} before worker admission; no PR code executed")
 
 
 def selector_active(t, *, reject_stopped=False):
     """Confirm this group's selector is still running in the parent attempt."""
-    selector = selector_job(t, include_not_granted=reject_stopped)
+    selector = selector_job(t)
     if reject_stopped:
         reject_stopped_selector(t, selector)
     if selector is None:
         return False
-    # Diagnostic lookup includes skipped grants to detect failed selectors.
-    # They still cannot prove that a selector is active for authorization.
-    if reject_stopped and not any(step["name"] == GRANT_STEP and step.get("conclusion") in (None, "success")
-                                  for step in selector["steps"]):
-        return False
-    waits = [step for step in selector["steps"] if step["name"] == WAIT_STEP]
+    steps = selector["steps"]
+    grants = [step for step in steps if step["name"] == GRANT_STEP]
+    waits = [step for step in steps if step["name"] == WAIT_STEP]
     return (selector["status"] == "in_progress"
             and selector["conclusion"] is None
-            and len(waits) == 1 and waits[0].get("conclusion") != "skipped"
+            and len(waits) == len(grants) == 1
+            and waits[0].get("conclusion") != "skipped"
+            and grants[0].get("conclusion") in (None, "success")
             and all("conclusion" in step
                     and step["conclusion"] in (None, "success", "skipped", "neutral")
-                    for step in selector["steps"])
+                    for step in steps)
             and not any(
                 step["name"] == REVOKE_STEP
                 and step.get("status") in ("in_progress", "completed")
                 and step["conclusion"] != "skipped"
-                for step in selector["steps"]))
+                for step in steps))
 
 
 def sibling_needs_runner(t, deadline):
     """Once the sibling starts uploading its grant it cannot reserve another worker in this attempt."""
     try:
+        peer = dict(t, group=1 - t["group"])
         with admission_window(deadline):
-            job = required_admission_read(selector_job, dict(t, group=1 - t["group"]), include_not_granted=True)
+            job = required_admission_read(selector_job, peer)
         if job:
-            grant, = [step for step in job["steps"] if step["name"] == GRANT_STEP]
-            if (job["status"] == "completed" or grant.get("status") in ("in_progress", "completed")
-                    or grant.get("conclusion") == "success"):
+            if selector_stop_reason(job):
                 return False
+            grants = [step for step in job["steps"] if step["name"] == GRANT_STEP]
+            reserves = [step for step in job["steps"] if step["name"] == RESERVE_STEP]
+            waits = [step for step in job["steps"] if step["name"] == WAIT_STEP]
+            if len(grants) > 1 or len(reserves) > 1 or len(waits) > 1:
+                return None
+            if (job["status"] == "completed" or (waits and waits[0].get("status") in ("in_progress", "completed"))
+                    or (grants and
+                    (grants[0].get("status") in ("in_progress", "completed")
+                     or grants[0].get("conclusion") == "success"))):
+                return False
+            if reserves:
+                reserve = reserves[0]
+                if reserve.get("status") == "completed":
+                    return False if reserve.get("conclusion") is not None else None
+                if not grants and (reserve.get("status"), reserve.get("conclusion")) != ("in_progress", None):
+                    return None
+            if not grants and not reserves:
+                return None
             if job["status"] in ("queued", "in_progress") and job.get("conclusion") is None:
                 return True
     except urllib.error.HTTPError as error:
@@ -550,18 +574,22 @@ def required_admission_read(read, *args, **kwargs):
             return result
 
 
-def parent_meta(t, require_selector=False, *, deadline=None):
+def parent_meta(t, require_selector=False, *, deadline=None, verify_pr=None):
     """Validate the identity and liveness of the parent attempt."""
+    check(verify_pr is None or require_selector, "PR verification requires a selector check")
     if deadline is None:
-        return _parent_meta(t, require_selector)
+        return _parent_meta(t, require_selector, verify_pr)
     with admission_window(deadline):
-        return _parent_meta(t, require_selector)
+        return _parent_meta(t, require_selector, verify_pr)
 
 
-def active_selector_parent(t):
-    """Keep selector and final parent validation together across retries."""
+def active_selector_parent(t, *, verify_pr=None):
+    """Recheck the selector, optional PR authorization, and parent together."""
     window = ADMISSION_WINDOW.get()
-    if not selector_active(t, reject_stopped=window is not None and window.ticket == t):
+    active = selector_active(t, reject_stopped=window is not None and window.ticket == t)
+    if verify_pr is not None:
+        verify_pr()
+    if not active:
         return None
     p = run(t["parent"])
     parent_identity(t, p)
@@ -571,11 +599,17 @@ def active_selector_parent(t):
     return p
 
 
-def _parent_meta(t, require_selector):
-    # Polling and transient read failures share one bounded retry budget.
-    deadline = time.monotonic() + min(PARENT_POLLS * PARENT_POLL_SECONDS, admission_remaining())
-    status = None
-    for poll in range(PARENT_POLLS):
+def _parent_meta(t, require_selector, verify_pr):
+    window = ADMISSION_WINDOW.get()
+    worker = window is not None and window.ticket == t
+    final_admission = worker and require_selector
+    # Missing selector evidence can lag the grant, so final admission uses
+    # its existing deadline. Ordinary read failures still have a shorter bound.
+    deadline = (window.deadline if final_admission else
+                time.monotonic() + min(PARENT_POLLS * PARENT_POLL_SECONDS, admission_remaining()))
+    status = recovery_deadline = None
+    poll = 0
+    while True:
         error = None
         delay = PARENT_POLL_SECONDS
         try:
@@ -584,15 +618,24 @@ def _parent_meta(t, require_selector):
             status, conclusion = p.get("status"), p.get("conclusion")
             check("conclusion" in p and conclusion is None,
                   f"parent {t['parent']} not active: conclusion={conclusion!r}")
-            if status == "in_progress" and not require_selector:
-                return p
             check(status in ("in_progress", "queued", "pending", "requested", "waiting"),
                   f"parent {t['parent']} not active: status={status!r}")
+            # The running selector proves its own liveness without depending on
+            # GitHub indexing this step. A worker must still verify the selector.
+            own_selector = (os.environ.get("GITHUB_RUN_ID") == str(t["parent"])
+                            and os.environ.get("GITHUB_RUN_ATTEMPT") == str(t["attempt"])
+                            and os.environ.get("GROUP") == str(t["group"]))
+            if not require_selector and (status == "in_progress" or own_selector):
+                return p
             # GitHub can report a queued run while one of its jobs is executing.
             # The selector stays active until its worker finishes, so it proves
             # that this group is still live without trusting another group's job.
-            p = required_admission_read(active_selector_parent, t)
-            if p is not None:
+            active = required_admission_read(active_selector_parent, t, verify_pr=verify_pr)
+            if active is not None:
+                return active
+            if worker and not require_selector:
+                # Waiting for a grant is safe with an identity-checked parent;
+                # checkout still requires positive selector evidence below.
                 return p
         except OSError as exc:
             if (ADMISSION_WINDOW.get() is not None and isinstance(exc, urllib.error.HTTPError)
@@ -603,12 +646,27 @@ def _parent_meta(t, require_selector):
         if poll == 0:
             reason = "metadata temporarily unavailable" if error is not None else f"status={status}"
             print(f"parent {t['parent']} {reason}; waiting for its selector", flush=True)
-        if poll + 1 == PARENT_POLLS or time.monotonic() + delay > deadline:
+        poll += 1
+        if not final_admission and poll == PARENT_POLLS:
             break
+        now = time.monotonic()
+        if final_admission:
+            if error is not None and recovery_deadline is None:
+                recovery_deadline = now + WORKER_READ_RECOVERY_SECONDS
+            if error is None:
+                recovery_deadline = None
+            retry_until = min(deadline, recovery_deadline or deadline)
+            delay = metadata_poll_delay(delay, poll, retry_until - now)
+        else:
+            retry_until = deadline
+        if now + delay > retry_until or (final_admission and now + delay == retry_until):
+            break
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
         time.sleep(delay)
     if error is not None:
         raise error
-    raise ValueError(f"parent {t['parent']} still not active after {poll + 1} reads: status={status}")
+    raise ValueError(f"parent {t['parent']} still not active after {poll} reads: status={status}")
 
 
 class DispatchRevisionChanged(ValueError):
@@ -1488,7 +1546,7 @@ def check_parent_stopped(t):
 def check_grant_selector(t):
     """Stop only for a definitively stopped selector of the exact parent attempt and group."""
     try:
-        selector = selector_job(t, include_not_granted=True)
+        selector = selector_job(t)
     except OSError as error:
         return liveness_read_error(error)
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -1663,25 +1721,28 @@ def admit():
 
 def _finish_admission(t, source, head):
     proof = admission_artifact(t, proof_name(t), "real-pr-authorization.json")
-    pr = required_admission_read(one, f"/pulls/{int(t['pr'])}")
     # In-flight receipts from the old entrypoint retain their original
     # eligibility. New receipts bind the exact base and allow Draft PRs
     # independently of type labels.
     schema = proof.get("schema", 1) if proof else None
     base = proof.get("base_ref", "main" if schema == 1 else None) if proof else None
-    check(proof and schema in (1, 2) and proof["allowed"] == "true" and proof["verified_membership_http_status"] == 204
-          and int(proof["pr_number"]) == pr["number"] and proof["author"] == pr["user"]["login"]
-          and proof["head_repository"] == source == pr["head"]["repo"]["full_name"]
-          and proof["head_sha"] == head == pr["head"]["sha"] and pr["state"] == "open"
-          and not pr["head"]["repo"]["archived"]
-          and pr["base"]["repo"]["full_name"] == REPO
-          and pr["base"]["ref"] == base and base in RECEIPT_BASE_REFS
-          and (base == "main" or schema == 2)
-          and (schema == 2 or (not pr["draft"] and "kind/test-ci" in {v["name"] for v in pr["labels"]})),
-          "PR no longer matches authorization")
-    # The selector can fail while the parent run remains active. Check the
-    # exact selector again before the worker loads PR code.
-    parent_meta(t, require_selector=True)
+
+    def verify_pr():
+        pr = one(f"/pulls/{int(t['pr'])}")
+        check(proof and schema in (1, 2) and proof["allowed"] == "true"
+              and proof["verified_membership_http_status"] == 204
+              and int(proof["pr_number"]) == pr["number"] and proof["author"] == pr["user"]["login"]
+              and proof["head_repository"] == source == pr["head"]["repo"]["full_name"]
+              and proof["head_sha"] == head == pr["head"]["sha"] and pr["state"] == "open"
+              and not pr["head"]["repo"]["archived"] and pr["base"]["repo"]["full_name"] == REPO
+              and pr["base"]["ref"] == base and base in RECEIPT_BASE_REFS and (base == "main" or schema == 2)
+              and (schema == 2 or (not pr["draft"] and "kind/test-ci" in {v["name"] for v in pr["labels"]})),
+              "PR no longer matches authorization")
+
+    # Fail promptly for an invalid PR, then recheck it within the final
+    # selector/parent read so a long wait cannot authorize an out-of-date head.
+    required_admission_read(verify_pr)
+    parent_meta(t, require_selector=True, verify_pr=verify_pr)
     admission_remaining()
 
 

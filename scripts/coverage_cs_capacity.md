@@ -36,7 +36,9 @@ When complete inventory shows one CS slot for two waiting groups, group 0
 takes CS and group 1 can use Shanghai. The last waiting group prefers any
 verified CS slot and can use Shanghai when all CS pools are exhausted.
 Only when these two outcomes differ does the selector read its sibling's
-grant step in the same parent attempt. Missing peer metadata favors CS.
+control steps in the same parent attempt. An active reservation means the
+sibling is still selecting; a completed reservation or started wait means it
+has finished selecting. Missing peer metadata favors CS.
 
 While a job waits for a runner, its selector checks capacity after three
 minutes for an exact pool or five minutes for the shared label. Initial placement
@@ -91,6 +93,21 @@ waiting for GitHub to allow the first metadata read. An ambiguous dispatch
 response stops selection. Cleanup observes
 any outstanding cooldown. Exactly one grant authorizes a worker to check out
 PR code. The parent collects that worker's profile and merges both groups.
+
+GitHub can report the parent run as queued while a group selector is running,
+and its job metadata may lag behind execution. The running selector validates
+the parent attempt and uses its own execution as evidence of liveness. A worker
+can wait for its exact grant while selector metadata is incomplete. Before
+loading PR code, it still requires the grant, current PR authorization and a
+live selector with its wait step indexed. The live PR and parent are checked
+again after any metadata wait or API cooldown. When a successful selector
+read lacks the required evidence, each backed-off retry also checks the PR so
+an obsolete worker can exit; retries remain within the existing 19-minute
+worker admission budget.
+Persistent non-throttling read failures have a 90-second retry window after
+the first failure, subject to the existing in-flight HTTP deadlines. A completed,
+skipped grant or wait step stops the worker immediately. Admission fails
+closed if the evidence remains unavailable.
 
 ## Capacity credentials and diagnostics
 

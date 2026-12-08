@@ -44,6 +44,13 @@ class ParentAdmission(IsolatedActionsTestCase):
                            display_title=s.title(self.t, 'cs'), status='in_progress')
         self.selector_env = dict(GITHUB_RUN_ID='42', GITHUB_RUN_ATTEMPT='1', GROUP='0', PR='32922',
                                  HEAD=self.sha, SOURCE=self.src, CHILD='51', COVERAGE_INITIAL_LABEL=s.capacity.LABEL)
+        self.worker_env = dict(TICKET=json.dumps(self.t), GROUP='0', HEAD=self.sha, SOURCE=self.src, POOL='cs',
+                               GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='51')
+        self.proof = dict(schema=2, allowed='true', verified_membership_http_status=204, pr_number='32922',
+                          author='dev', head_repository=self.src, head_sha=self.sha, base_ref='main')
+        self.pr = dict(number=32922, user={'login': 'dev'}, state='open', draft=False,
+                       head={'repo': {'full_name': self.src, 'archived': False}, 'sha': self.sha},
+                       base={'repo': {'full_name': s.REPO}, 'ref': 'main'}, labels=[])
 
     def test_rerun_parent_identity_is_attempt_bound(self):
         rerun = dict(self.t,attempt=2)
@@ -112,6 +119,249 @@ class ParentAdmission(IsolatedActionsTestCase):
             jobs.assert_called_once_with('/actions/runs/42/attempts/1/jobs?per_page=100&page=1')
             sleep.assert_not_called()
 
+    def test_running_selector_does_not_require_its_own_stale_job_metadata(self):
+        # The job API can lag behind the step that is currently executing.
+        stale = self.selector(steps=[
+            {'name': 'Run actions/checkout', 'status': 'in_progress', 'conclusion': None},
+        ])
+
+        def select(ticket, *_):
+            ticket.update(revision=self.t['revision'], key=self.t['key'])
+            return 51, self.grant['nonce'], 'cs'
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {**self.selector_env, 'RUNNER_TEMP': tmp,
+                                     'GITHUB_OUTPUT': str(Path(tmp, 'outputs'))}), \
+             patch.object(s, 'run', return_value=dict(self.p, status='queued')), \
+             patch.object(s, 'one', return_value={'jobs': [stale]}), \
+             patch.object(s, 'select_worker', side_effect=select) as select_worker, \
+             patch.object(s, 'PARENT_POLLS', 2), patch.object(s.time, 'sleep') as sleep:
+            s.choose()
+            self.assertEqual(json.loads(Path(tmp, 'grant.json').read_text())['child'], 51)
+            select_worker.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_self_liveness_is_bound_to_the_selector_run_attempt_and_group(self):
+        queued = dict(self.p, status='queued')
+        for changed in ({'GITHUB_RUN_ID': '51'}, {'GITHUB_RUN_ATTEMPT': '2'}, {'GROUP': '1'}):
+            with self.subTest(changed=changed), patch.dict(os.environ, {**self.selector_env, **changed}), \
+                 patch.object(s, 'run', return_value=queued), patch.object(s, 'one', return_value={'jobs': []}), \
+                 patch.object(s, 'PARENT_POLLS', 1):
+                with self.assertRaisesRegex(ValueError, 'still not active'):
+                    s.parent_meta(self.t)
+        with patch.dict(os.environ, self.selector_env), patch.object(s, 'run', return_value=queued), \
+             patch.object(s, 'one', return_value={'jobs': []}), patch.object(s, 'PARENT_POLLS', 1):
+            with self.assertRaisesRegex(ValueError, 'still not active'):
+                s.parent_meta(self.t, require_selector=True)
+
+    def test_worker_waits_for_indexed_wait_step_before_final_admission(self):
+        reserve = self.selector(steps=[{'name': s.RESERVE_STEP,
+                                        'status': 'in_progress', 'conclusion': None}])
+        grant = self.selector(steps=[{'name': s.RESERVE_STEP,
+                                      'status': 'completed', 'conclusion': 'success'},
+                                     {'name': s.GRANT_STEP, 'status': 'in_progress', 'conclusion': None}])
+        for wait_indexed in (True, False):
+            expected = [reserve, reserve, grant, self.selector() if wait_indexed else grant]
+            observations, observed = iter(expected), []
+            now = [0]
+
+            def one(path):
+                if path.startswith('/pulls/'):
+                    return self.pr
+                job = next(observations)
+                observed.append(job)
+                return {'jobs': [job]}
+
+            with self.subTest(wait_indexed=wait_indexed), patch.dict(os.environ, self.worker_env), \
+                 patch.object(s, 'run', return_value=dict(self.p, status='queued')), \
+                 patch.object(s, 'one', side_effect=one), patch.object(s, 'child_meta'), \
+                 patch.object(s, 'artifact', side_effect=[self.grant, self.proof]), \
+                 patch.object(s, 'WORKER_ADMISSION_SECONDS', 10), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now[0]), \
+                 patch.object(s.time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0] + delay)) as sleep:
+                if wait_indexed:
+                    s.admit()
+                else:
+                    with self.assertRaisesRegex(ValueError, 'still not active'):
+                        s.admit()
+                self.assertEqual(observed, expected)
+                sleep.assert_called_once_with(s.PARENT_POLL_SECONDS)
+
+    def test_worker_admission_recovers_when_selector_metadata_lags_over_a_minute(self):
+        stale = self.selector(steps=[dict(name='Run actions/checkout', status='completed', conclusion='success')])
+        stopped = self.selector(steps=[dict(name=s.RESERVE_STEP, status='completed', conclusion='failure')])
+        cleanup = self.selector(steps=[dict(name=s.REVOKE_STEP, status='in_progress', conclusion=None)])
+        pr_changes = ('pr_changed', 'pr_changed_unconfirmed', 'pr_throttled_pending',
+                      'pr_throttled_changed', 'parent_throttled_changed')
+        for outcome, budget in (('recover', 120), ('pr_changed', 120), ('pr_changed_unconfirmed', 120),
+                                ('pr_throttled_pending', 120), ('pr_throttled_changed', 120),
+                                ('parent_throttled_changed', 120),
+                                ('stopped', 120), ('cleanup', 120),
+                                ('unconfirmed', s.WORKER_ADMISSION_SECONDS)):
+            now, reads, pr_reads = [0], [], [0]
+
+            def parent(_run):
+                if outcome == 'parent_throttled_changed' and pr_reads[0] >= 2 and now[0] == 0:
+                    raise urllib.error.HTTPError('/parent', 429, 'throttled', {'Retry-After': '40'}, None)
+                return dict(self.p, status='queued')
+
+            def one(path):
+                if path.startswith('/pulls/'):
+                    if (now[0] == 0 and (outcome == 'pr_throttled_changed'
+                                         or (outcome == 'pr_throttled_pending' and pr_reads[0] >= 1))):
+                        raise urllib.error.HTTPError(path, 429, 'throttled', {'Retry-After': '40'}, None)
+                    pr_reads[0] += 1
+                    return dict(self.pr, state='closed') if outcome in pr_changes and now[0] >= 40 else self.pr
+                reads.append(now[0])
+                job = (self.selector() if outcome in ('pr_throttled_changed', 'parent_throttled_changed')
+                       or (outcome in ('recover', 'pr_changed') and now[0] >= 80) else
+                       stopped if outcome == 'stopped' and now[0] >= 20 else
+                       cleanup if outcome == 'cleanup' and now[0] >= 20 else stale)
+                return {'jobs': [job]}
+
+            with self.subTest(outcome=outcome), patch.dict(os.environ, self.worker_env), \
+                 patch.object(s, 'run', side_effect=parent), \
+                 patch.object(s, 'one', side_effect=one), patch.object(s, 'child_meta'), \
+                 patch.object(s, 'artifact', side_effect=[self.grant, self.proof]), \
+                 patch.object(s, 'WORKER_ADMISSION_SECONDS', budget), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now[0]), \
+                 patch.object(s.time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0] + delay)), \
+                 patch.object(s.secrets, 'randbelow', return_value=0):
+                if outcome == 'recover':
+                    s.admit()
+                    self.assertGreaterEqual(now[0], 80)
+                else:
+                    error = ('selector is stopping' if outcome in ('stopped', 'cleanup') else
+                             'PR no longer matches authorization' if outcome in pr_changes
+                             else 'still not active')
+                    with self.assertRaisesRegex(ValueError, error):
+                        s.admit()
+                    if outcome in ('stopped', 'cleanup'):
+                        self.assertLess(now[0], 40)
+                    elif outcome in ('pr_changed_unconfirmed', 'pr_throttled_pending'):
+                        self.assertLess(now[0], 80)
+                    elif outcome == 'unconfirmed':
+                        self.assertGreaterEqual(now[0], budget - 30)
+                self.assertLess(now[0], budget)
+                self.assertLessEqual(len(reads), 8 + budget // s.GRANT_SELECTOR_POLL_SECONDS)
+                self.assertLessEqual(pr_reads[0], len(reads) + 1)
+
+    def test_worker_waits_on_partial_selector_metadata_but_rejects_definite_stop(self):
+        reserve = dict(name=s.RESERVE_STEP, status='in_progress', conclusion=None)
+        for steps, active in (([reserve, dict(name=s.GRANT_STEP, status='pending', conclusion=None)], True),
+                              ([reserve, dict(name=s.WAIT_STEP, status='pending', conclusion=None)], True),
+                              ([dict(name=s.WAIT_STEP, status='in_progress', conclusion=None)], True),
+                              ([reserve, dict(name=s.GRANT_STEP, status='completed', conclusion='skipped')], False),
+                              ([reserve, dict(name=s.WAIT_STEP, status='completed', conclusion='skipped')], False)):
+            selector = self.selector(steps=steps)
+            with self.subTest(steps=steps), patch.object(s, 'run', return_value=dict(self.p, status='queued')) as parent, \
+                 patch.object(s, 'one', return_value={'jobs': [selector]}), \
+                 patch.object(s, 'PARENT_POLLS', 1), s.admission_window(ticket=self.t):
+                if active:
+                    self.assertEqual(s.parent_meta(self.t)['id'], self.t['parent'])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'selector is stopping'):
+                        s.parent_meta(self.t)
+                parent.assert_called_once_with(self.t['parent'])
+                if active:
+                    self.assertFalse(s.selector_active(self.t, reject_stopped=True))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'selector is stopping'):
+                        s.selector_active(self.t, reject_stopped=True)
+
+    def test_worker_rejects_definitively_stopped_partial_selector(self):
+        for name, status, conclusion in ((s.RESERVE_STEP, 'completed', 'failure'),
+                                         (s.GRANT_STEP, 'completed', 'skipped'),
+                                         (s.WAIT_STEP, 'completed', 'skipped'),
+                                         (s.REVOKE_STEP, 'in_progress', None)):
+            failed = self.selector(steps=[{'name': name, 'status': status, 'conclusion': conclusion}])
+            with self.subTest(step=name), patch.dict(os.environ, self.worker_env), \
+                 patch.object(s, 'run', return_value=dict(self.p, status='queued')), \
+                 patch.object(s, 'one', return_value={'jobs': [failed]}), patch.object(s, 'artifact') as artifact:
+                with self.assertRaisesRegex(ValueError, 'selector is stopping.*no PR code executed'):
+                    s.admit()
+                artifact.assert_not_called()
+
+    def test_completed_cleanup_without_conclusion_is_not_definite_failure(self):
+        unknown = self.selector(steps=[dict(name=s.REVOKE_STEP, status='completed', conclusion=None)])
+        with patch.object(s, 'one', return_value={'jobs': [unknown]}):
+            self.assertEqual(s.check_grant_selector(self.t), (s.GRANT_SELECTOR_POLL_SECONDS, False))
+            self.assertFalse(s.selector_active(self.t, reject_stopped=True))
+
+    def test_invalid_receipt_fails_before_waiting_for_selector(self):
+        for proof in (dict(self.proof, allowed='false'), dict(self.proof, head_sha='c' * 40),
+                      dict(self.proof, verified_membership_http_status=403), dict(self.proof, base_ref='other')):
+            with self.subTest(proof=proof), patch.dict(os.environ, self.worker_env), \
+                 patch.object(s, 'wait_for_grant'), patch.object(s, 'artifact', return_value=proof), \
+                 patch.object(s, 'one', return_value=self.pr) as read, patch.object(s.time, 'sleep') as sleep:
+                with self.assertRaisesRegex(ValueError, 'PR no longer matches authorization'):
+                    s.admit()
+                read.assert_called_once_with('/pulls/32922')
+                sleep.assert_not_called()
+
+    def test_final_selector_transport_errors_remain_bounded(self):
+        for code, latency in ((403, 0), (503, 0), (503, 12)):
+            now, reads = [0], []
+
+            def selector(_path):
+                reads.append(now[0])
+                now[0] += latency
+                raise urllib.error.HTTPError('/jobs', code, 'unavailable', None, None)
+
+            with self.subTest(code=code, latency=latency), patch.object(s, 'run', return_value=self.p), \
+                 patch.object(s, 'one', side_effect=selector), patch.object(s, 'WORKER_READ_RECOVERY_SECONDS', 30), \
+                 patch.object(s.time, 'monotonic', side_effect=lambda: now[0]), \
+                 patch.object(s.time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0] + delay)), \
+                 patch.object(s.secrets, 'randbelow', return_value=0), s.admission_window(deadline=300, ticket=self.t):
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    s.parent_meta(self.t, require_selector=True)
+            raised.exception.close()
+            if code == 403:
+                self.assertEqual((now[0], len(reads)), (0, 1))
+            else:
+                self.assertLess(reads[-1], latency + 30)
+                self.assertLessEqual(now[0], 30 + 2 * latency)
+                self.assertLessEqual(len(reads), 6)
+
+    def test_partial_selector_metadata_still_requires_exact_live_group_and_attempt(self):
+        reserve = {'name': s.RESERVE_STEP, 'status': 'in_progress', 'conclusion': None}
+        cases = (
+            ([self.selector(group=1, steps=[reserve])], 'still not active'),
+            ([self.selector(run_attempt=2, steps=[reserve])], 'selector identity mismatch'),
+            ([self.selector(steps=[reserve]), self.selector(id=124, steps=[reserve])], 'ambiguous parent selector'),
+            ([self.selector(steps=[dict(reserve, status='pending')])], 'still not active'),
+            ([self.selector(status='completed', conclusion='cancelled', steps=[reserve])], 'still not active'),
+        )
+        for jobs, error in cases:
+            with self.subTest(jobs=jobs), patch.object(s, 'run', return_value=dict(self.p, status='queued')), \
+                 patch.object(s, 'one', return_value={'jobs': jobs}), patch.object(s, 'PARENT_POLLS', 1):
+                with self.assertRaisesRegex(ValueError, error):
+                    s.parent_meta(self.t)
+
+    def test_sibling_placement_uses_indexed_control_steps(self):
+        for status, conclusion, grant, expected in (
+            ('in_progress', None, False, True),
+            ('completed', 'success', False, False),
+            ('completed', 'failure', False, False),
+            ('completed', 'success', True, False),
+            ('completed', None, False, None),
+            ('pending', None, False, None),
+        ):
+            steps = [dict(name=s.RESERVE_STEP, status=status, conclusion=conclusion)]
+            if grant:
+                steps.append(dict(name=s.GRANT_STEP, status='pending', conclusion=None))
+            with self.subTest(status=status, conclusion=conclusion, grant=grant), \
+                 patch.object(s, 'one', return_value={'jobs': [self.selector(group=1, steps=steps)]}):
+                self.assertIs(s.sibling_needs_runner(self.t, time.monotonic() + 10), expected)
+        for status, expected in (('in_progress', False), ('pending', None)):
+            steps = [dict(name=s.WAIT_STEP, status=status, conclusion=None)]
+            with self.subTest(wait_status=status), \
+                 patch.object(s, 'one', return_value={'jobs': [self.selector(group=1, steps=steps)]}):
+                self.assertIs(s.sibling_needs_runner(self.t, time.monotonic() + 10), expected)
+        steps = [dict(name=s.REVOKE_STEP, status='in_progress', conclusion=None)]
+        with patch.object(s, 'one', return_value={'jobs': [self.selector(group=1, steps=steps)]}):
+            self.assertIs(s.sibling_needs_runner(self.t, time.monotonic() + 10), False)
+
     def test_selector_lookup_checks_group_attempt_and_pages(self):
         others = [self.selector(group=1,id=i) for i in range(100)]
         with patch.object(s,'one',side_effect=[{'jobs':others}, {'jobs':[self.selector()]}]) as jobs:
@@ -174,9 +424,9 @@ class ParentAdmission(IsolatedActionsTestCase):
         with patch.object(s, 'PARENT_POLLS', 2), patch.object(s, 'run', return_value=self.p), \
              patch.object(s, 'one', return_value={'jobs': [selector]}), patch.object(s.time, 'sleep') as sleep, \
              s.admission_window(ticket=self.t):
-            with self.assertRaisesRegex(ValueError, 'still not active'):
+            with self.assertRaisesRegex(ValueError, 'selector is stopping'):
                 s.parent_meta(self.t, require_selector=True)
-        sleep.assert_called_once_with(s.PARENT_POLL_SECONDS)
+        sleep.assert_not_called()
 
     def test_parent_metadata_errors_retry_only_when_transient(self):
         def http(code, headers=None):
@@ -311,32 +561,18 @@ class ParentAdmission(IsolatedActionsTestCase):
                 self.assertEqual(reads, [(42, t) for t in expected_times])
                 self.assertEqual(now, expected_times[-1])
 
-    def test_queued_parent_dispatch_requires_its_active_selector(self):
+    def test_running_selector_never_dispatches_for_stopped_or_wrong_parent(self):
         env = dict(GITHUB_RUN_ATTEMPT='1',GITHUB_RUN_ID='42',GROUP='0',HEAD=self.sha,
                    SOURCE=self.src,PR='32922')
-        assigned = dict(id=9,status='in_progress',runner_id=1,
-                        runner_name='cs-jed-nc-n1-pr-v1-abc-runner-def')
-        for active in (False, True):
-            def metadata(path):
-                if '/jobs?' in path:
-                    return {'jobs':[self.selector()] if active else []}
-                return {'object':{'sha':'b'*40}}
-
-            with self.subTest(active=active), tempfile.TemporaryDirectory() as tmp, \
+        for parent, error in ((dict(self.p, status='completed', conclusion='cancelled'), 'not active'),
+                              (dict(self.p, status='queued', run_attempt=2), 'identity mismatch: run_attempt')):
+            with self.subTest(parent=parent), tempfile.TemporaryDirectory() as tmp, \
                  patch.dict(os.environ,{**env,'RUNNER_TEMP':tmp,'COVERAGE_INITIAL_LABEL':s.capacity.LABEL}), \
-                 patch.object(s,'run',return_value=dict(self.p,status='queued')), \
-                 patch.object(s,'one',side_effect=metadata), patch.object(s,'dispatch',return_value=(51, 'cs', assigned, 1)) as dispatch, \
-                 patch.object(s,'output'), \
-                 patch.object(s,'PARENT_POLLS',2), patch.object(s.time,'sleep'):
-                if active:
+                 patch.object(s,'run',return_value=parent), patch.object(s,'dispatch') as dispatch:
+                with self.assertRaisesRegex(ValueError, error):
                     s.choose()
-                    dispatch.assert_called_once()
-                    grant = json.loads(Path(tmp,'grant.json').read_text())
-                    self.assertEqual((grant['child'],grant['ticket']['group']),(51,0))
-                else:
-                    with self.assertRaisesRegex(ValueError,'still not active'):
-                        s.choose()
-                    dispatch.assert_not_called()
+                dispatch.assert_not_called()
+
     def test_real_grant_path_and_terminal_change_before_checkout(self):
         grant=dict(child=51,ticket=self.t,pool='cs',nonce='test-nonce')
         proof=dict(allowed='true',verified_membership_http_status=204,pr_number='32922',
@@ -354,7 +590,7 @@ class ParentAdmission(IsolatedActionsTestCase):
                  patch.object(s.time,'sleep'), patch.object(s,'one',return_value=pr), \
                  patch.object(s,'artifact',side_effect=[grant,proof]):
                 if cancel:
-                    with self.assertRaisesRegex(ValueError,'cancelled'):
+                    with self.assertRaisesRegex(ValueError,'parent 42 not active'):
                         s.admit()
                 else:
                     s.admit()
@@ -429,8 +665,13 @@ class ParentAdmission(IsolatedActionsTestCase):
                 nonlocal now
                 now += seconds
 
+            def parent_check(*_args, **kwargs):
+                if verify_pr := kwargs.get('verify_pr'):
+                    verify_pr()
+
             with self.subTest(code=code, resolves=resolves), patch.dict(os.environ, env), \
-                 patch.object(s, 'parent_meta') as parent, patch.object(s, 'run', side_effect=reads) as get, \
+                 patch.object(s, 'parent_meta', side_effect=parent_check) as parent, \
+                 patch.object(s, 'run', side_effect=reads) as get, \
                  patch.object(s, 'artifact') as artifact, patch.object(s, 'one', return_value=pr), \
                  patch.object(s, 'selector_job', return_value=None), patch.object(s, 'WORKER_ADMISSION_SECONDS', 2 * interval), \
                  patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', side_effect=sleep):
@@ -443,7 +684,8 @@ class ParentAdmission(IsolatedActionsTestCase):
                     artifact.side_effect = read
                     s.admit()
                     self.assertEqual(artifact.call_count, 2)
-                    self.assertEqual(parent.call_args.kwargs, {'require_selector': True})
+                    self.assertTrue(parent.call_args.kwargs['require_selector'])
+                    self.assertTrue(callable(parent.call_args.kwargs['verify_pr']))
                 else:
                     failure = (ValueError, 'no PR code executed') if code == 404 else (TimeoutError, 'retry budget')
                     with self.assertRaisesRegex(*failure):
@@ -2227,7 +2469,7 @@ class Queue(IsolatedActionsTestCase):
         workflows = Path(__file__).resolve().parents[1] / '.github/workflows'
         selector = (workflows / 'coverage-queue-handoff.yaml').read_text()
         collector = (workflows / 'coverage-merge.yaml').read_text()
-        for name in (s.GRANT_STEP, s.WAIT_STEP, s.REVOKE_STEP):
+        for name in (s.RESERVE_STEP, s.GRANT_STEP, s.WAIT_STEP, s.REVOKE_STEP):
             self.assertEqual(selector.count(f'name: {name}\n'), 1)
         self.assertLess(selector.index('scripts.coverage_standby choose'), selector.index('scripts.coverage_standby wait'))
         revoke = selector.split(f'name: {s.REVOKE_STEP}\n')[1]
@@ -2298,9 +2540,15 @@ class QueueRecovery(IsolatedActionsTestCase):
                 if isinstance(outcome, urllib.error.HTTPError):
                     next_request = now + int((outcome.headers or {}).get("Retry-After", 0))
                     raise outcome
+                if outcome == "reserving":
+                    steps = [dict(name=s.RESERVE_STEP, status="in_progress", conclusion=None)]
+                elif outcome == "reserved":
+                    steps = [dict(name=s.RESERVE_STEP, status="completed", conclusion="success")]
+                else:
+                    steps = [dict(name=s.GRANT_STEP, conclusion=None if outcome == "pending" else outcome)]
                 jobs = [] if outcome is None else [dict(name=f"Route Coverage group {1-group} / GROUP{1-group}",
                     run_id=42, run_attempt=attempt, status="in_progress", conclusion=None,
-                    steps=[dict(name=s.GRANT_STEP, conclusion=None if outcome == "pending" else outcome)])]
+                    steps=steps)]
                 return {"jobs": jobs}, now
             if path == f"/actions/workflows/{s.WORKER}/dispatches":
                 child = 51 + len(children)
@@ -2678,6 +2926,7 @@ class QueueRecovery(IsolatedActionsTestCase):
         shanghai = s.capacity.SHANGHAI
         for group, offers, peer, target in (
                 (0, one, (), self.primary), (1, one, ("pending",), shanghai),
+                (1, one, ("reserving",), shanghai), (1, one, ("reserved",), self.primary),
                 (1, same_pool, ("pending",), shanghai),
                 (1, one, ("success",), self.primary), (1, one, (None,), self.primary),
                 (0, zero, ("pending",), None), (0, zero, (None,), None), (0, zero, ("success",), shanghai)):
