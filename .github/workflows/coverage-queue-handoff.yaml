@@ -92,6 +92,7 @@ jobs:
         path: ${{ runner.temp }}/real-pr-authorization.json
         if-no-files-found: error
     - name: Prepare the Kubernetes client for capacity selection
+      timeout-minutes: 1
       env:
         CS_COVERAGE_CAPACITY_KUBECONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
         CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
