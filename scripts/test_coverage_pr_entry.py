@@ -273,28 +273,30 @@ class EntryTest(unittest.TestCase):
                 values[key] = match.group(1)
             self.assertEqual(values, {keys[0]: "2", keys[1]: slots})
             script = step_script("coverage_ut", workflow)
-            prefix = 'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py"'
-            launch = script.split(prefix, 1)[1].split(" &\n", 1)[0]
-            self.assertIn(f"scripts/{driver}", launch)
-            # Exercise the configured child command independently of the pinned supervisor.
-            command = "env " + launch.split("-- env ", 1)[1]
+            self.assertEqual(script.count("-- env CGO_CFLAGS="), 1)
+            launch = script.split("-- env ", 1)[1].split(" &\n", 1)[0]
+            self.assertEqual(launch.count(driver), 1)
+            # Exercise the configured child command independently of the supervisor.
+            command = "env " + launch
             for remove_slot in (False, True):
                 with self.subTest(workflow=name, remove_slot=remove_slot), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
-                    scripts = root / ".ci-workflow" / "scripts"
-                    scripts.mkdir(parents=True)
                     # Capture the environment at the configured driver's entrypoint.
-                    probe = scripts / driver
-                    probe.write_text(textwrap.dedent('''\
+                    probe_source = textwrap.dedent('''\
                         #!/usr/bin/env python3
                         import json, os
                         keys = ("MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", "MO_TEST_CLUSTER_ADMISSION_SLOTS")
                         with open(os.environ["ADMISSION_CAPTURE"], "w") as stream:
                             json.dump({key: os.environ.get(key) for key in keys}, stream)
                         print('{"Action":"pass","Package":"fixture"}')
-                    '''))
-                    probe.chmod(0o755)
+                    ''')
+                    for scripts in (root / ".ci-workflow" / "scripts", root / "runner" / "coverage-workflow"):
+                        scripts.mkdir(parents=True)
+                        probe = scripts / driver
+                        probe.write_text(probe_source)
+                        probe.chmod(0o755)
                     env = dict(os.environ, **values, GITHUB_WORKSPACE=directory,
+                               RUNNER_TEMP=str(root / "runner"), COVERAGE_UT_TEST_TIMEOUT_SECONDS="3600",
                                ADMISSION_CAPTURE=str(root / "capture.json"),
                                COVERAGE_UT_PACKAGE_PARALLELISM="2",
                                COVERAGE_UT_EMBEDDED_PACKAGE_PARALLELISM="2", cgo_cflags="", cgo_ldflags="",
