@@ -37,6 +37,10 @@ on:
       - 'scripts/test_coverage_pr_entry.py'
       - 'scripts/summarize_ut_report.py'
       - 'scripts/test_coverage_failure_display.py'
+      - 'scripts/run_coverage_ut.py'
+      - 'scripts/test_run_coverage_ut.py'
+      - 'scripts/run_coverage_packages.py'
+      - 'scripts/test_run_coverage_packages.py'
       - 'scripts/test_merge_trigger_tke_subject.py'
       - 'scripts/run_coverage_ut_phases.sh'
       - 'scripts/test_run_coverage_ut_phases.py'
@@ -130,6 +134,11 @@ jobs:
         run: python3 -m unittest scripts.test_cs_s3_coverage scripts.test_coverage_cs_build_tools scripts.test_coverage_pr_entry scripts.test_coverage_cs_capacity scripts.test_coverage_standby -v
       - name: Test Coverage UT failure display
         run: python3 -m unittest scripts.test_coverage_failure_display -v
+      - name: Test Coverage UT supervision and package execution
+        timeout-minutes: 3
+        env:
+          GOTOOLCHAIN: local
+        run: python3 -m unittest scripts.test_run_coverage_ut scripts.test_run_coverage_packages -v
       - name: Test TKE merge subject identity contract
         run: python3 scripts/test_merge_trigger_tke_subject.py -v
       - name: Test coverage UT pass split

@@ -47,6 +47,8 @@ jobs:
           scripts/coverage_failure.py
           scripts/summarize_ut_report.py
           scripts/coverage_cs_build_tools.sh
+          scripts/run_coverage_ut.py
+          scripts/run_coverage_packages.py
         sparse-checkout-cone-mode: false
         persist-credentials: false
     - id: reader
@@ -96,6 +98,8 @@ jobs:
         set -euo pipefail
         install -m 0444 .coverage-worker/scripts/coverage_failure.py "$RUNNER_TEMP/coverage_failure.py"
         install -m 0444 .coverage-worker/scripts/summarize_ut_report.py "$RUNNER_TEMP/coverage-summarize-ut-report.py"
+        install -d -m 0755 "$RUNNER_TEMP/coverage-workflow"
+        install -m 0444 .coverage-worker/scripts/run_coverage_ut.py .coverage-worker/scripts/run_coverage_packages.py "$RUNNER_TEMP/coverage-workflow/"
     - name: Install CS runner build dependencies
       id: build_tools
       if: steps.reader.outputs.site != 'shanghai'
@@ -130,6 +134,10 @@ jobs:
           config
         sparse-checkout-cone-mode: true
         path: .ci-workflow
+    - name: Preserve pinned Coverage measurement helpers
+      run: |
+        set -euo pipefail
+        install -m 0444 .ci-workflow/scripts/run_measured_coverage_packages.py .ci-workflow/scripts/go_rebuild_metrics.py "$RUNNER_TEMP/coverage-workflow/"
     - name: Set up the Shanghai Coverage build environment
       if: steps.reader.outputs.site == 'shanghai'
       uses: matrixorigin/CI/actions/setup-env@5fc75d89bc2841e50ae1557d28ebd9aaec6ec3e2
@@ -507,7 +515,7 @@ jobs:
           fi
           wait "${pid}"
         }
-        python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py" \
+        python "$RUNNER_TEMP/coverage-workflow/run_coverage_ut.py" \
           --report "${coverage_report}" \
           --progress "${coverage_progress}" \
           --status "${coverage_status}" \
@@ -516,10 +524,11 @@ jobs:
           --pid-file "${runner_pid_file}" \
           --cwd "$GITHUB_WORKSPACE" \
           --timeout-seconds "${COVERAGE_UT_TEST_TIMEOUT_SECONDS}" \
+          --package-idle-timeout-seconds 1200 \
           --heartbeat-seconds "${COVERAGE_UT_HEARTBEAT_SECONDS}" \
           --console-heartbeat-seconds "${COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS}" \
           -- env CGO_CFLAGS="${cgo_cflags}" CGO_LDFLAGS="${cgo_ldflags}" \
-          python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_measured_coverage_packages.py" \
+          python "$RUNNER_TEMP/coverage-workflow/run_measured_coverage_packages.py" \
           --parallel "${COVERAGE_UT_PACKAGE_PARALLELISM}" \
           --profile "${coverage_profile}" --coverpkg="${cover_pkgs}" \
           ${test_scope} &

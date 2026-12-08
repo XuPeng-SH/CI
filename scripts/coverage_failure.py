@@ -55,6 +55,7 @@ REASONS = {
     "coverage_profile_artifact_upload_failure": "Coverage profile upload failed",
     "incremental_cache_validation_failure": "Incremental cache validation failed",
     "internal_deadline": "Coverage UT timed out",
+    "package_no_progress": "Coverage package made no test progress before its deadline",
     "fallback_deadline": "Coverage UT timed out",
     "runner_unresponsive": "Coverage UT runner stopped responding",
     "runner_exit_without_status": "Coverage UT runner exited before recording a result",

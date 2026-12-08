@@ -491,6 +491,18 @@ class EntryTest(unittest.TestCase):
         # The command, package scope, execution budgets and profile compaction
         # are shared by both sites. Real S3 is covered separately post-commit.
         measured = worker.split('        phase_start discover_packages\n', 1)[1].split('    - name: Print failed coverage UT packages and tests\n', 1)[0]
+        # Normalize only the intentional supervisor/scheduler handoff; keep
+        # the existing guard over discovery, scope, profile and other budgets.
+        substitutions = (
+            ('python "$RUNNER_TEMP/coverage-workflow/run_coverage_ut.py"',
+             'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py"'),
+            ('python "$RUNNER_TEMP/coverage-workflow/run_measured_coverage_packages.py"',
+             'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_measured_coverage_packages.py"'),
+            ('          --package-idle-timeout-seconds 1200 \\\n', ''),
+        )
+        for new, old in substitutions:
+            self.assertEqual(measured.count(new), 1)
+            measured = measured.replace(new, old)
         self.assertEqual(hashlib.sha256(('        phase_start discover_packages\n' + measured).encode()).hexdigest(),
                          "d404810dddde5a4b25f28a15f28c8d467497efa85a4866109516c2626daa2399")
         caller = (ROOT/".github/workflows/coverage-ut.yaml").read_text()
@@ -513,6 +525,38 @@ class EntryTest(unittest.TestCase):
         ):
             self.assertEqual(s.count(declaration), 1)
             s = s.replace(declaration, "")
+        supervisor_checkout = (
+            '      - name: Checkout trusted Coverage supervisor\n'
+            '        timeout-minutes: 10\n'
+            '        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3\n'
+            '        with:\n'
+            '          token: ${{ secrets.TOKEN_ACTION }}\n'
+            '          repository: matrixorigin/CI\n'
+            '          ref: ${{ job.workflow_sha }}\n'
+            '          sparse-checkout: scripts/run_coverage_ut.py\n'
+            '          sparse-checkout-cone-mode: false\n'
+            '          persist-credentials: false\n'
+            '          path: .coverage-supervisor\n'
+            '      - name: Preserve trusted Coverage supervisor\n'
+            '        run: |\n'
+            '          set -euo pipefail\n'
+            '          install -m 0444 .coverage-supervisor/scripts/run_coverage_ut.py "$RUNNER_TEMP/coverage-supervisor.py"\n'
+        )
+        substitutions = (
+            (supervisor_checkout, ''),
+            ('    # The cache-enabled failure path has 315m of step limits: 30m for the\n'
+             '    # three checkouts, 20m cache seeding, 190m coverage, 15m Go/Python setup,',
+             '    # The cache-enabled failure path has 305m of step limits: 20m for the\n'
+             '    # two checkouts, 20m cache seeding, 190m coverage, 15m Go/Python setup,'),
+            ('    timeout-minutes: 320\n', '    timeout-minutes: 310\n'),
+            ('python "$RUNNER_TEMP/coverage-supervisor.py"',
+             'python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py"'),
+            ('            --package-idle-timeout-seconds 1200 \\\n', ''),
+            ('-timeout="${COVERAGE_UT_TEST_TIMEOUT_SECONDS}s"', '-timeout=20m'),
+        )
+        for new, old in substitutions:
+            self.assertEqual(s.count(new), 1)
+            s = s.replace(new, old)
         checkout = "repository: matrixorigin/CI\n          ref: "+LEGACY_HELPER_SHA
         self.assertEqual(s.count(checkout), 1)
         runner = ("    # Keep both routes for main and 4.2-dev on the shared CS and Shanghai pools.\n"

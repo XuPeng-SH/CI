@@ -154,15 +154,15 @@ jobs:
     environment: ci
     # Keep both routes for main and 4.2-dev on the shared CS and Shanghai pools.
     runs-on: ${{ (github.base_ref == 'main' || github.base_ref == '4.2-dev') && 'amd64-mo-shanghai-ut-safe' || 'amd64-mo-guangzhou-2xlarge16' }}
-    # The cache-enabled failure path has 305m of step limits: 20m for the
-    # two checkouts, 20m cache seeding, 190m coverage, 15m Go/Python setup,
+    # The cache-enabled failure path has 315m of step limits: 30m for the
+    # three checkouts, 20m cache seeding, 190m coverage, 15m Go/Python setup,
     # 5m cache status, and 55m for failure reports, artifacts, final status,
     # and failure propagation. Reserve 5m for job overhead and post-action
     # cleanup. Success paths skip the failure-only steps.
     # The wrapper below enforces the test deadline before this job-level last
     # resort; the job timeout is never the diagnostic mechanism for a stuck
     # test.
-    timeout-minutes: 310
+    timeout-minutes: 320
     steps:
       - name: Checkout MatrixOne source
         # Low-speed limits apply after connection; proxy CONNECT/TLS stalls
@@ -209,6 +209,21 @@ jobs:
             scripts/summarize_ut_report.py
           sparse-checkout-cone-mode: false
           path: .ci-workflow
+      - name: Checkout trusted Coverage supervisor
+        timeout-minutes: 10
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          token: ${{ secrets.TOKEN_ACTION }}
+          repository: matrixorigin/CI
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/run_coverage_ut.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+          path: .coverage-supervisor
+      - name: Preserve trusted Coverage supervisor
+        run: |
+          set -euo pipefail
+          install -m 0444 .coverage-supervisor/scripts/run_coverage_ut.py "$RUNNER_TEMP/coverage-supervisor.py"
       # Import completed seed entries, not a directory-emptiness heuristic.
       # The trusted action records cost/provenance; Go still validates cache keys.
       - id: seed_caches
@@ -478,7 +493,7 @@ jobs:
             fi
             wait "${pid}"
           }
-          python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py" \
+          python "$RUNNER_TEMP/coverage-supervisor.py" \
             --report "${coverage_report}" \
             --progress "${coverage_progress}" \
             --status "${coverage_status}" \
@@ -487,6 +502,7 @@ jobs:
             --pid-file "${runner_pid_file}" \
             --cwd "$GITHUB_WORKSPACE" \
             --timeout-seconds "${COVERAGE_UT_TEST_TIMEOUT_SECONDS}" \
+            --package-idle-timeout-seconds 1200 \
             --heartbeat-seconds "${COVERAGE_UT_HEARTBEAT_SECONDS}" \
             --console-heartbeat-seconds "${COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS}" \
             -- env CGO_CFLAGS="${cgo_cflags}" CGO_LDFLAGS="${cgo_ldflags}" \
@@ -496,7 +512,7 @@ jobs:
             --embedded-parallelism "${COVERAGE_UT_EMBEDDED_PACKAGE_PARALLELISM}" \
             --scope "${scope_file}" --embedded "${embedded_file}" \
             -- -mod=readonly -count=1 -json -short -v -tags matrixone_test \
-            -timeout=20m \
+            -timeout="${COVERAGE_UT_TEST_TIMEOUT_SECONDS}s" \
             -covermode=set -coverpkg="${cover_pkgs}" &
           coverage_runner_pid=$!
           fallback_deadline=$((SECONDS + COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS))

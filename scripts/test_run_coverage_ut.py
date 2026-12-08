@@ -9,6 +9,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).with_name("run_coverage_ut.py")
@@ -17,7 +18,7 @@ import run_coverage_ut
 
 
 class RunCoverageUTTest(unittest.TestCase):
-    def run_wrapper(self, child_source: str, timeout: int = 5, extra_env=None, pid_file=None):
+    def run_wrapper(self, child_source: str, timeout: int = 5, extra_env=None, pid_file=None, package_idle=None):
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory)
         root = Path(directory)
@@ -35,6 +36,7 @@ class RunCoverageUTTest(unittest.TestCase):
         ]
         env = os.environ.copy()
         env.update(extra_env or {})
+        idle_args = [] if package_idle is None else ["--package-idle-timeout-seconds", str(package_idle)]
         result = subprocess.run(
             [
                 sys.executable,
@@ -55,6 +57,7 @@ class RunCoverageUTTest(unittest.TestCase):
                 str(timeout),
                 "--heartbeat-seconds",
                 "0.05",
+                *idle_args,
                 "--",
                 *command,
             ],
@@ -64,6 +67,77 @@ class RunCoverageUTTest(unittest.TestCase):
             text=True,
         )
         return result, report, progress, status, timeout_diagnostics, timing, pid_file
+
+    def test_package_progress_ignores_output_and_forgets_finished_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "report"
+            progress = run_coverage_ut.Progress()
+
+            def write(events, now):
+                with report.open("a") as target:
+                    for event in events:
+                        target.write(json.dumps(event) + "\n")
+                progress.consume(report, now)
+
+            write([{"Action": "start", "Package": "stuck"},
+                   {"Action": "run", "Package": "stuck", "Test": "TestStuck"}], 10)
+            write([None, [], {"Action": "start", "Package": "active"},
+                   {"Action": "output", "Package": "stuck", "Test": "TestStuck"}], 15)
+            self.assertEqual(progress.stalled_package(21, 10)["package"], "stuck")
+            write([{"Action": "pass", "Package": "stuck", "Test": "TestStuck"},
+                   {"Action": "pass", "Package": "stuck"},
+                   {"Action": "run", "Package": "active", "Test": "TestNext"}], 21)
+            self.assertEqual(progress.active_packages.keys(), {"active"})
+            self.assertIsNone(progress.stalled_package(30, 10))
+            self.assertEqual(progress.stalled_package(31, 10)["last_test"], "TestNext")
+
+    def test_sequential_test_progress_can_exceed_the_idle_limit(self):
+        result, _report, _progress, status, _diagnostics, _timing, _pid_file = self.run_wrapper(
+            """
+            import json, time
+            print(json.dumps({'Action': 'start', 'Package': 'pkg/active'}), flush=True)
+            for n in range(5):
+                print(json.dumps({'Action': 'run', 'Package': 'pkg/active', 'Test': f'Test{n}'}), flush=True)
+                time.sleep(0.5)
+                print(json.dumps({'Action': 'pass', 'Package': 'pkg/active', 'Test': f'Test{n}'}), flush=True)
+            print(json.dumps({'Action': 'pass', 'Package': 'pkg/active'}), flush=True)
+            """, timeout=8, package_idle=2,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(status.read_text())["result"], "passed")
+
+    def test_noisy_stalled_package_is_not_hidden_by_other_package_progress(self):
+        result, _report, _progress, status, diagnostics, _timing, pid_file = self.run_wrapper(
+            """
+            import json, signal, sys, time
+            signal.signal(signal.SIGQUIT, lambda *_: sys.exit(0))
+            print(json.dumps({'Action': 'run', 'Package': 'pkg/stuck', 'Test': 'TestStuck'}), flush=True)
+            for n in range(100):
+                print(json.dumps({'Action': 'output', 'Package': 'pkg/stuck', 'Test': 'TestStuck'}), flush=True)
+                print(json.dumps({'Action': 'run', 'Package': 'pkg/active', 'Test': f'Test{n}'}), flush=True)
+                time.sleep(0.1)
+            """, timeout=5, package_idle=1,
+        )
+        self.assertEqual(result.returncode, 124, result.stderr)
+        data = json.loads(status.read_text())
+        self.assertEqual(data["reason"], "package_no_progress")
+        self.assertEqual(data["stalled_package"]["package"], "pkg/stuck")
+        self.assertEqual(data["stalled_package"]["last_test"], "TestStuck")
+        self.assertIn("stalled_package=pkg/stuck", diagnostics.read_text())
+        self.assertFalse(pid_file.exists())
+
+    def test_overall_deadline_still_bounds_continuously_progressing_tests(self):
+        result, _report, _progress, status, _diagnostics, _timing, _pid_file = self.run_wrapper(
+            """
+            import json, signal, sys, time
+            signal.signal(signal.SIGQUIT, lambda *_: sys.exit(0))
+            for n in range(100):
+                print(json.dumps({'Action': 'run', 'Package': 'pkg/active', 'Test': f'Test{n}'}), flush=True)
+                time.sleep(0.1)
+            """, timeout=1, package_idle=2,
+        )
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(json.loads(status.read_text())["reason"], "internal_deadline")
 
     def test_pid_file_failure_cleans_started_process_group(self):
         directory = tempfile.mkdtemp()
@@ -159,6 +233,43 @@ class RunCoverageUTTest(unittest.TestCase):
             os.kill(grandchild_pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+    def test_timeout_diagnostic_failure_cleans_the_running_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            child_pid = root / "child.pid"
+            pid_file = root / "runner.pid.json"
+            child = (
+                "import json,os,pathlib,sys,time; "
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); "
+                "print(json.dumps({'Action':'run','Package':'p','Test':'TestStuck'}),flush=True); "
+                "time.sleep(30)"
+            )
+            args = run_coverage_ut.parse_args([
+                "--report", str(root / "report"), "--progress", str(root / "progress"),
+                "--status", str(root / "status"), "--timeout-diagnostics", str(root / "diagnostics"),
+                "--pid-file", str(pid_file), "--timeout-seconds", "1", "--heartbeat-seconds", "0.05",
+                "--", sys.executable, "-u", "-c", child, str(child_pid),
+            ])
+            with patch.object(run_coverage_ut, "dump_timeout_diagnostics", side_effect=OSError("diagnostic write failed")):
+                with self.assertRaisesRegex(OSError, "diagnostic write failed"):
+                    run_coverage_ut.run(args)
+            self.assertFalse(pid_file.exists())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(child_pid.read_text()), 0)
+
+    def test_cleanup_failure_keeps_process_group_record_for_parent_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "runner.pid.json"
+            pid_file.write_text('{"process_group_id": 123}')
+            process = Mock()
+            process.poll.return_value = None
+            process.wait.side_effect = subprocess.TimeoutExpired("coverage", 5)
+            with patch.object(run_coverage_ut, "signal_group"), \
+                    patch.object(run_coverage_ut, "process_group_exists", return_value=False):
+                with self.assertRaisesRegex(OSError, "did not exit"):
+                    run_coverage_ut.cleanup_process_group(process, 123, pid_file)
+            self.assertTrue(pid_file.exists())
 
     def test_success_records_last_test_and_status(self):
         result, report, progress, status, timeout_diagnostics, timing, pid_file = self.run_wrapper(

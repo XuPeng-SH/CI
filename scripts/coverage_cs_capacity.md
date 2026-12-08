@@ -112,3 +112,17 @@ Only authorized preflight and recovery steps receive these credentials.
 Run `python3 -m scripts.coverage_cs_capacity` to inspect the same
 capacity data. It writes aggregate JSON to stdout and reports
 unavailable sites on stderr.
+
+## Coverage test deadlines
+
+Both Coverage routes bound the entire test phase to 60 minutes. The supervisor
+also stops the group when one running Go package has no test lifecycle event
+for 20 minutes. Starting, finishing, pausing, or resuming a test counts as an
+event; log output alone does not. The timeout report identifies the package
+and its last observed event before the process group is stopped.
+
+The inactivity deadline is per package, not per test: progress by another
+test in the same package can postpone it. The overall deadline remains the
+final bound. The Go package timeout uses that same overall budget as a
+backstop. These deadlines do not reduce cluster admission waits or change
+the test and coverage scope.

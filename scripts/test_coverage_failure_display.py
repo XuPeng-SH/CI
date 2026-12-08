@@ -114,6 +114,8 @@ class CoverageFailureDisplayTest(unittest.TestCase):
             (["phase=discover_packages status=124"], None, True,
              "Go package discovery (exit 124) · Coverage phase timed out"),
             ([], "producer_timeout", False, "Coverage UT timed out"),
+            ([], {"result": "timeout", "reason": "package_no_progress"}, False,
+             "Coverage package made no test progress before its deadline"),
         )
         for phase, status, timeout, expected in cases:
             with self.subTest(expected=expected), tempfile.TemporaryDirectory() as folder:
