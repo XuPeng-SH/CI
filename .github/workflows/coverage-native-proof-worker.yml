@@ -13,7 +13,7 @@ permissions:
   actions: read
 jobs:
   produce:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.COVERAGE_SELECTOR_RUNNER_LABEL || 'ubuntu-latest' }}
     outputs:
       artifact_id: ${{ steps.publish.outputs.artifact-id }}
       attempt: ${{ steps.produce.outputs.attempt }}
