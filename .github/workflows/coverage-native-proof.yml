@@ -1,0 +1,45 @@
+name: Coverage native job proof
+on:
+  push:
+    branches: [proof/coverage-native-routing]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  group0:
+    uses: ./.github/workflows/coverage-native-proof-worker.yml
+    with:
+      group: 0
+  group1:
+    uses: ./.github/workflows/coverage-native-proof-worker.yml
+    with:
+      group: 1
+  merge:
+    if: ${{ always() }}
+    needs: [group0, group1]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify both producer outputs
+        env:
+          GROUP0_RESULT: ${{ needs.group0.result }}
+          GROUP1_RESULT: ${{ needs.group1.result }}
+          GROUP0_ID: ${{ needs.group0.outputs.artifact_id }}
+          GROUP1_ID: ${{ needs.group1.outputs.artifact_id }}
+          GROUP0_ATTEMPT: ${{ needs.group0.outputs.attempt }}
+          GROUP1_ATTEMPT: ${{ needs.group1.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          printf 'Results: %s %s; producer attempts: %s %s\n' "$GROUP0_RESULT" "$GROUP1_RESULT" "$GROUP0_ATTEMPT" "$GROUP1_ATTEMPT"
+          [[ "$GROUP0_RESULT" == success && "$GROUP1_RESULT" == success ]]
+          [[ "$GROUP0_ID" =~ ^[0-9]+$ && "$GROUP1_ID" =~ ^[0-9]+$ && "$GROUP0_ID" != "$GROUP1_ID" ]]
+          [[ "$GROUP0_ATTEMPT" == 1 && "$GROUP1_ATTEMPT" == 2 && "$GITHUB_RUN_ATTEMPT" == 2 ]]
+      - name: Download the exact producer artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          artifact-ids: ${{ format('{0},{1}', needs.group0.outputs.artifact_id, needs.group1.outputs.artifact_id) }}
+          path: ${{ runner.temp }}/proof
+      - name: Verify successful output survived the rerun
+        run: |
+          set -euo pipefail
+          [[ "$(cat "$RUNNER_TEMP/proof/proof-0-attempt-1/group.txt")" == 'group=0 attempt=1' ]]
+          [[ "$(cat "$RUNNER_TEMP/proof/proof-1-attempt-2/group.txt")" == 'group=1 attempt=2' ]]

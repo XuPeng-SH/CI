@@ -1,0 +1,36 @@
+name: Coverage native producer proof
+on:
+  workflow_call:
+    inputs:
+      group: {type: number, required: true}
+    outputs:
+      artifact_id:
+        value: ${{ jobs.produce.outputs.artifact_id }}
+      attempt:
+        value: ${{ jobs.produce.outputs.attempt }}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ steps.publish.outputs.artifact-id }}
+      attempt: ${{ steps.produce.outputs.attempt }}
+    steps:
+      - name: Simulate a failed group on the first attempt
+        if: ${{ inputs.group == 1 && github.run_attempt == 1 }}
+        run: exit 1
+      - id: produce
+        env:
+          GROUP: ${{ inputs.group }}
+        run: |
+          set -euo pipefail
+          printf 'group=%s attempt=%s\n' "$GROUP" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/group.txt"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - id: publish
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: proof-${{ inputs.group }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/group.txt
+          if-no-files-found: error
