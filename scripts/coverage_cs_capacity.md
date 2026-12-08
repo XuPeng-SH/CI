@@ -9,8 +9,10 @@ the standard GitHub-hosted runner concurrency limit with other CI jobs.
 To use a separate pool, set the MatrixOne repository variable
 `COVERAGE_SELECTOR_RUNNER_LABEL` to the label of an already provisioned,
 trusted Linux runner pool. The pool must be available to MatrixOne, support
-jobs lasting up to six hours, have Python 3, Git and `kubectl`, and be able to
-reach GitHub Actions and the configured read-only CS capacity endpoints.
+jobs lasting up to six hours, have Python 3, Git and Bash, and be able to
+reach GitHub Actions and the configured read-only CS capacity endpoints. If
+`kubectl` is absent when kubeconfig credentials are configured, the selector
+downloads the pinned client from `pkgs.k8s.io` and verifies its checksum.
 Selectors use an Actions write token and read-only capacity credentials, so
 the runner must be ephemeral and isolated from untrusted jobs. A
 GitHub-hosted larger runner using a GitHub-owned Ubuntu image is one option;

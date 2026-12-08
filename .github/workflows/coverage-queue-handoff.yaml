@@ -52,6 +52,7 @@ jobs:
           scripts/coverage_standby.py
           scripts/coverage_failure.py
           scripts/coverage_cs_capacity.py
+          scripts/coverage_prepare_kubectl.sh
           scripts/coverage_pr_entry.py
         sparse-checkout-cone-mode: false
         persist-credentials: false
@@ -90,6 +91,17 @@ jobs:
         name: real-pr-retry-${{ github.run_id }}-attempt-${{ github.run_attempt }}-group-${{ inputs.group }}
         path: ${{ runner.temp }}/real-pr-authorization.json
         if-no-files-found: error
+    - name: Prepare the Kubernetes client for capacity selection
+      env:
+        CS_COVERAGE_CAPACITY_KUBECONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+        CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+        CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+        CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
+      run: |
+        kubectl_bin=$(bash scripts/coverage_prepare_kubectl.sh)
+        if [[ -n "$kubectl_bin" ]]; then
+          printf '%s\n' "$kubectl_bin" >> "$GITHUB_PATH"
+        fi
     - id: select
       name: Reserve a runner with bounded reassignment
       timeout-minutes: 85

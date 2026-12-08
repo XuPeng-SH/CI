@@ -104,6 +104,7 @@ jobs:
           sparse-checkout: |
             scripts/coverage_pr_entry.py
             scripts/coverage_cs_capacity.py
+            scripts/coverage_prepare_kubectl.sh
             scripts/coverage_preflight_placement.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
