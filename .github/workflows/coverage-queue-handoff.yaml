@@ -35,7 +35,7 @@ jobs:
       github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/4.2-dev')) &&
       (github.event.pull_request.base.ref == 'main' ||
       (inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev'))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.COVERAGE_SELECTOR_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 360
     environment: ci
     permissions:

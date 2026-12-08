@@ -1,5 +1,27 @@
 # Coverage runner placement
 
+## Selector runner capacity
+
+Each Coverage group holds a selector runner while it reserves a worker and
+waits for its result. By default, selectors run on `ubuntu-latest` and share
+the standard GitHub-hosted runner concurrency limit with other CI jobs.
+
+To use a separate pool, set the MatrixOne repository variable
+`COVERAGE_SELECTOR_RUNNER_LABEL` to the label of an already provisioned,
+trusted Linux runner pool. The pool must be available to MatrixOne, support
+jobs lasting up to six hours, have Python 3, Git and `kubectl`, and be able to
+reach GitHub Actions and the configured read-only CS capacity endpoints.
+Selectors use an Actions write token and read-only capacity credentials, so
+the runner must be ephemeral and isolated from untrusted jobs. A
+GitHub-hosted larger runner using a GitHub-owned Ubuntu image is one option;
+its usage is billed, including for public repositories. `ubuntu-slim` is not
+suitable: it shares the standard concurrency limit and has a 15-minute limit.
+
+Validate the pool's capacity, permissions and dependencies before setting the
+variable. An unavailable label leaves selectors queued; it does not fall back
+automatically. Remove the variable to route new selectors to `ubuntu-latest`.
+This setting does not change worker placement or the CI test scope.
+
 For an eligible PR to `main` or `4.2-dev`, the entry workflow checks that the
 four S3 test files used with site credentials match the PR's common ancestor
 with the protected target branch. A PR that inherits those files stays eligible
@@ -15,7 +37,7 @@ both groups request the shared CS label. At the first dispatch, the selector
 refreshes any preflight decision older than three minutes. This includes time
 spent reading the worker revision and checking the parent.
 Each group has its own reservation, so it can move independently if another
-run takes the observed capacity. This costs one hosted selector and one initial
+run takes the observed capacity. This costs one selector runner and one initial
 child dispatch per group. A failed-job rerun rechecks the live PR and confirms the group's
 previously granted workers have finished. It takes a fresh capacity snapshot
 before dispatching its first reservation.
@@ -74,7 +96,7 @@ pool can serve any remaining group. Each group can try up to four placements,
 including its first. After the fourth, it waits for assignment without further
 capacity reads. A live reservation with no verified alternative keeps its
 queue position for the remainder of the 84-minute selection budget. Selection
-and waiting for the UT result share the hosted job's six-hour limit.
+and waiting for the UT result share the selector job's six-hour limit.
 
 The selector checks assignment immediately before withdrawal. If GitHub rejects
 cancellation with a rate limit or a metadata read outlasts the 15-second offer,
