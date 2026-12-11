@@ -129,6 +129,39 @@ jobs:
         run: python3 -m unittest scripts.test_prepare_coverage_diff -v
       - name: Test coverage native runtime paths
         run: python3 scripts/test_coverage_native_runtime.py -v
+      - name: Resolve the pinned Coverage helper
+        id: coverage_helper
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          pattern = r'(?m)^[ \t]*repository: matrixorigin/CI[ \t]*\n[ \t]*ref: ([0-9a-f]{40})[ \t]*$'
+          refs = []
+          for name in ('coverage-ut.yaml', 'coverage-queue-handoff.yaml', 'coverage-worker.yaml'):
+              matches = re.findall(pattern, (Path('.github/workflows') / name).read_text())
+              if len(matches) != 1:
+                  raise SystemExit(f'{name}: expected exactly one pinned helper ref')
+              refs.append(matches[0])
+          if len(set(refs)) != 1:
+              raise SystemExit('Coverage helper refs differ')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'ref={refs[0]}\n')
+          PY
+      - name: Check out the pinned Coverage helper
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: matrixorigin/CI
+          ref: ${{ steps.coverage_helper.outputs.ref }}
+          path: .coverage-helper-test
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Test the pinned node-cache native preparation
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.coverage-helper-test/scripts
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -m unittest -v test_node_compile_cache.NodeCacheTests.test_prepare_native_accepts_current_headers_and_rejects_missing_required_headers
       - name: Test Coverage worker placement and PR admission
         timeout-minutes: 3
         run: python3 -m unittest scripts.test_cs_s3_coverage scripts.test_coverage_cs_build_tools scripts.test_coverage_pr_entry scripts.test_coverage_cs_capacity scripts.test_coverage_standby -v
