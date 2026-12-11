@@ -127,7 +127,7 @@ jobs:
       with:
         token: ${{ secrets.TOKEN_ACTION || github.token }}
         repository: matrixorigin/CI
-        ref: 7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589
+        ref: 5e3bd3f527694410f89a485efc479c34dd993f2f
         persist-credentials: false
         sparse-checkout: |
           scripts
