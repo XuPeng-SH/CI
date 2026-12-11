@@ -677,7 +677,6 @@ jobs:
           if [[ "${{ steps.native-cache.outputs.cache-hit }}" == "true" ]] && \
             [[ -f thirdparties/install/include/xxhash.h ]] && \
             [[ -f thirdparties/install/include/usearch.h ]] && \
-            [[ -f thirdparties/install/lib/libroaring.a ]] && \
             [[ -f thirdparties/install/lib/libusearch_c.a ]] && \
             [[ "$onnx_usable" == "true" ]] && \
             [[ -f cgo/libmo.a ]] && \
@@ -746,7 +745,6 @@ jobs:
           fi
           test -f thirdparties/install/include/xxhash.h
           test -f thirdparties/install/include/usearch.h
-          test -f thirdparties/install/lib/libroaring.a
           test -f thirdparties/install/lib/libusearch_c.a
           if [[ "${{ steps.native-requirements.outputs.onnx-required }}" == "true" ]]; then
             find thirdparties/install/lib -maxdepth 1 -type f -name 'onnxruntime*.so' -print -quit | grep -q .

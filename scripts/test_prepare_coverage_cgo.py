@@ -23,7 +23,7 @@ if [[ "${target}" == "${FAIL_TARGET:-}" ]]; then
 fi
 if [[ "${target}" == "cgo" && "${CREATE_HEADERS:-0}" == "1" ]]; then
   mkdir -p thirdparties/install/include
-  for header in xxhash.h roaring.h usearch.h; do
+  for header in xxhash.h usearch.h; do
     if [[ "${header}" != "${OMIT_HEADER:-}" ]]; then
       touch "thirdparties/install/include/${header}"
     fi
@@ -75,7 +75,7 @@ def test_config_failure_stops_before_cgo(tmp_path):
     assert log_path.read_text().splitlines() == ["clean", "config"]
 
 
-@pytest.mark.parametrize("missing_header", ["xxhash.h", "roaring.h", "usearch.h"])
+@pytest.mark.parametrize("missing_header", ["xxhash.h", "usearch.h"])
 def test_missing_required_headers_fails_preparation(tmp_path, missing_header):
     """A nominal make result must not admit an incomplete native install."""
     bin_dir, log_path = _fake_make(tmp_path)
