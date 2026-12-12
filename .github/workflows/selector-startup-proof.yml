@@ -1,0 +1,30 @@
+name: Isolated selector startup proof
+on:
+  push:
+    branches: [proof/coverage-selector-startup]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  route:
+    name: Route Coverage group ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1]
+    uses: ./.github/workflows/selector-startup-proof-worker.yml
+    with:
+      group: ${{ matrix.group }}
+  verify:
+    if: always()
+    needs: route
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          STATUS: ${{ needs.route.result }}
+          G0: ${{ needs.route.outputs.group0_child }}
+          G1: ${{ needs.route.outputs.group1_child }}
+        run: |
+          echo "attempt=$GITHUB_RUN_ATTEMPT status=$STATUS group0=$G0 group1=$G1"
+          [[ "$STATUS" == success && "$G0" == 0-2 && "$G1" == 1-1 ]]
