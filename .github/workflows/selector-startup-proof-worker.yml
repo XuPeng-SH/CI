@@ -18,7 +18,7 @@ jobs:
       fail-fast: true
       matrix:
         role: ${{ fromJSON(github.run_attempt == 1 && '["select","watch"]' || '["select"]') }}
-    runs-on: ${{ matrix.role == 'select' && inputs.group == 0 && github.run_attempt == 1 && 'offline-ci529-proof' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.role == 'select' && inputs.group == 0 && github.run_attempt == 1 && fromJSON('{"group":"offline-ci529-proof","labels":"offline-ci529-proof"}') || 'ubuntu-latest' }}
     timeout-minutes: 2
     outputs:
       child: ${{ steps.select.outputs.child }}
