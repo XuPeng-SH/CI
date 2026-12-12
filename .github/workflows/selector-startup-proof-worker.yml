@@ -13,23 +13,34 @@ permissions:
   actions: read
 jobs:
   select:
-    name: GROUP${{ inputs.group }}${{ matrix.role == 'watch' && ' startup' || '' }}
+    name: ${{ matrix.role == 'watch' && 'Check startup / ' || '' }}GROUP${{ inputs.group }}
     strategy:
       fail-fast: true
       matrix:
-        role: ${{ fromJSON(github.run_attempt == 1 && '["select","watch"]' || '["select"]') }}
-    runs-on: ${{ matrix.role == 'select' && inputs.group == 0 && github.run_attempt == 1 && fromJSON('{"group":"offline-ci529-proof","labels":"offline-ci529-proof"}') || 'ubuntu-latest' }}
-    timeout-minutes: 2
+        role: ${{ fromJSON(github.run_attempt == 1 && '["pool","watch"]' || '["hosted"]') }}
+    runs-on: ${{ matrix.role == 'pool' && inputs.group == 0 && 'offline-ci529-proof' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ matrix.role == 'watch' && 2 || 3 }}
     outputs:
       child: ${{ steps.select.outputs.child }}
     steps:
-      - name: Watch selector startup
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Check that the selector started
         if: matrix.role == 'watch'
+        env:
+          GROUP: ${{ inputs.group }}
+          ACTIONS_TOKEN: ${{ github.token }}
         run: |
-          sleep 15
-          [[ "${{ inputs.group }}" == 1 ]]
+          python3 - <<'PYPROBE'
+          from scripts import coverage_standby as s
+          s.API = 'https://api.github.com/repos/XuPeng-SH/CI'
+          s.SELECTOR_STARTUP_SECONDS = 40
+          s.startup()
+          PYPROBE
       - name: Reserve a runner with bounded reassignment
         id: select
-        if: matrix.role == 'select'
+        if: matrix.role != 'watch'
         run: |
           echo "child=${{ inputs.group }}-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
