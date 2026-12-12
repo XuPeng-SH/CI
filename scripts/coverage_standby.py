@@ -339,8 +339,8 @@ def startup():
                 time.sleep(metadata_poll_delay(delay, polls, remaining, fast_polls=1))
     except AdmissionDeadlineExceeded:
         pass
-    raise TimeoutError(f"Could not confirm GROUP{t['group']} selector startup within "
-                       f"{SELECTOR_STARTUP_SECONDS}s. Re-run failed jobs to use ubuntu-latest.")
+    raise SystemExit(f"::error::Could not confirm GROUP{t['group']} selector startup within "
+                     f"{SELECTOR_STARTUP_SECONDS}s. Re-run failed jobs to use ubuntu-latest.")
 
 
 def selector_stop_reason(selector):
