@@ -18,35 +18,57 @@ jobs:
       fail-fast: true
       matrix:
         role: ${{ fromJSON(github.run_attempt == 1 && '["select","watch"]' || '["select"]') }}
-    runs-on: ${{ matrix.role == 'select' && github.run_attempt == 1 && 'ubuntu-24.04' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.role == 'select' && github.run_attempt == 1 && inputs.group == 0 && 'offline-ci529-proof' || 'ubuntu-latest' }}
     timeout-minutes: ${{ matrix.role == 'watch' && 2 || 3 }}
     outputs:
       child: ${{ steps.select.outputs.child }}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts
-      - name: Check that the selector started
-        if: matrix.role == 'watch'
-        env:
-          GROUP: ${{ inputs.group }}
-          ACTIONS_TOKEN: ${{ github.token }}
-        run: |
-          python3 - <<'PYPROBE'
-          from scripts import coverage_standby as s
-          s.API = 'https://api.github.com/repos/XuPeng-SH/CI'
-          s.SELECTOR_STARTUP_SECONDS = 40
-          s.startup()
-          PYPROBE
-      - name: Reserve a runner with bounded reassignment
-        id: select
-        if: matrix.role == 'select'
-        run: |
-          echo "child=${{ inputs.group }}-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-
-      - name: Simulate an already running worker failure after startup
-        if: matrix.role == 'select' && inputs.group == 0 && github.run_attempt == 1
-        run: |
-          sleep 20
+    - id: scripts
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      continue-on-error: ${{ matrix.role == 'watch' }}
+      timeout-minutes: ${{ matrix.role == 'watch' && 1 || 360 }}
+      with:
+        sparse-checkout: |
+          scripts/coverage_standby.py
+          scripts/coverage_failure.py
+          scripts/coverage_cs_capacity.py
+          scripts/coverage_prepare_kubectl.sh
+          scripts/coverage_pr_entry.py
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+    # A failed observer must not cancel a selector or its admitted worker.
+    - id: startup
+      name: Check that the selector started
+      if: matrix.role == 'watch' && steps.scripts.outcome == 'success'
+      continue-on-error: true
+      timeout-minutes: 5
+      env:
+        GROUP: ${{ inputs.group }}
+        ACTIONS_TOKEN: ${{ github.token }}
+      run: |
+        python3 - <<'PYPROBE'
+        from scripts import coverage_standby as s
+        if s.os.environ["GROUP"] == "1":
+            raise SystemExit("Simulated unavailable Jobs API")
+        s.API = 'https://api.github.com/repos/XuPeng-SH/CI'
+        s.SELECTOR_STARTUP_SECONDS = 30
+        s.startup()
+        PYPROBE
+    - name: Stop a confirmed queue stall
+      if: matrix.role == 'watch'
+      env:
+        CHECK: ${{ steps.startup.outcome }}
+        QUEUED: ${{ steps.startup.outputs.queued }}
+      run: |
+        if [[ "$CHECK" != success ]]; then
+          echo "::warning::Startup check unavailable. Leaving the selector running."
+        elif [[ "$QUEUED" == true ]]; then
+          echo "::error::Selector still queued after the startup check. Re-run failed jobs to use ubuntu-latest."
           exit 1
+        fi
+    - name: Reserve a runner with bounded reassignment
+      id: select
+      if: matrix.role == 'select'
+      run: |
+        sleep 10
+        echo "child=${{ inputs.group }}-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"

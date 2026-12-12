@@ -318,29 +318,40 @@ def selector_job(t, *, include_unstarted=False):
 
 
 def startup():
-    """Watch this group's queue only. The matrix owns cancellation and reruns."""
+    """Only positive queue evidence at the deadline can stop the selector."""
     t = dict(parent=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
              group=int(os.environ["GROUP"]))
+    deadline = time.monotonic() + SELECTOR_STARTUP_SECONDS
     polls = 0
-    try:
-        with admission_window(time.monotonic() + SELECTOR_STARTUP_SECONDS) as window:
-            while True:
-                try:
-                    job = selector_job(t, include_unstarted=True)
-                    if job and job["status"] in ("in_progress", "completed"):
-                        return
-                    delay = PARENT_POLL_SECONDS
-                except OSError as error:
-                    delay, _ = metadata_read_retry(error)
-                polls += 1
-                remaining = window.remaining()
-                if delay >= remaining:
+    # Allow one extra HTTP budget for a fresh read at the deadline. A stale
+    # list, a missing job or a failed read must never revoke a running worker.
+    with admission_window(deadline + 30):
+        while True:
+            final = time.monotonic() >= deadline
+            try:
+                job = selector_job(t, include_unstarted=True)
+            except OSError as error:
+                delay, _ = metadata_read_retry(error)
+                if final or delay > deadline - time.monotonic():
+                    print("::warning::Selector status unavailable. Skipping startup check.")
+                    return
+            else:
+                if job and job["status"] in ("in_progress", "completed"):
+                    return
+                if final:
                     break
-                time.sleep(metadata_poll_delay(delay, polls, remaining, fast_polls=1))
-    except AdmissionDeadlineExceeded:
-        pass
-    raise SystemExit(f"::error::Could not confirm GROUP{t['group']} selector startup within "
-                     f"{SELECTOR_STARTUP_SECONDS}s. Re-run failed jobs to use ubuntu-latest.")
+                polls += 1
+                remaining = max(0, deadline - time.monotonic())
+                delay = min(remaining, metadata_poll_delay(PARENT_POLL_SECONDS, polls, remaining, fast_polls=1))
+            time.sleep(delay)
+
+        if not unassigned(job) or job.get("steps"):
+            print("::warning::Could not confirm the selector is queued. Skipping cancellation.")
+            return
+        current = one(f"/actions/jobs/{int(job['id'])}")
+        if (current["id"] == job["id"] and current["run_id"] == t["parent"]
+                and current["run_attempt"] == t["attempt"] and unassigned(current) and not current.get("steps")):
+            output(queued="true")
 
 
 def selector_stop_reason(selector):
@@ -1307,14 +1318,16 @@ def wait_for_assignment(r, t, pool, job, cache, interval, checkpoint, deadline):
 def select_worker(t, deadline):
     """Hold one reservation at a time and bound the number of handoffs."""
     attempted = []
-    configs = capacity.capacity_configs(os.environ)
+    configs = None
     sibling_done_selecting = False
     peer_pool = None
     label = None
     offer_valid_until = 0
 
     def offers(ended, queued_at):
-        nonlocal peer_pool, offer_valid_until
+        nonlocal peer_pool, offer_valid_until, configs
+        if configs is None and deadline - time.monotonic() > capacity.SNAPSHOT_SECONDS:
+            configs = capacity.placement_configs()
         if deadline - time.monotonic() <= capacity.SNAPSHOT_SECONDS:
             offer_valid_until = deadline
             return None, None, False
