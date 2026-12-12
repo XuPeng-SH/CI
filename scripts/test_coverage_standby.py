@@ -98,7 +98,7 @@ class ParentAdmission(IsolatedActionsTestCase):
             'id': 123,
             'run_id': 42,
             'run_attempt': 1,
-            'name': f'Matrixone UT Coverage execution / Route Coverage group {group} / select',
+            'name': f'Matrixone UT Coverage execution / Route Coverage group {group} / GROUP{group}',
             'status': 'in_progress',
             'conclusion': None,
             'steps': [
@@ -393,10 +393,43 @@ class ParentAdmission(IsolatedActionsTestCase):
             with self.assertRaisesRegex(ValueError,'ambiguous parent selector'):
                 s.selector_active(self.t)
 
-    def test_selector_is_identified_by_group_and_grant_step(self):
-        job = self.selector(name='Matrixone UT Coverage execution / Route Coverage group 0 / GROUP0')
-        with patch.object(s,'one',return_value={'jobs':[job]}):
+    def test_startup_ignores_watch_and_sibling_without_relaxing_worker_admission(self):
+        watch = self.selector(name='Route Coverage group 0 / Check startup / GROUP0')
+        others = [watch, self.selector(group=1)]
+        for state in ('in_progress', 'completed'):
+            started = self.selector(status=state, steps=[])
+            responses = [{'jobs': others}, {'jobs': others + [self.selector(status='queued', steps=[])]},
+                         {'jobs': others + [started]}]
+            with self.subTest(state=state), patch.dict(os.environ, self.selector_env), \
+                 patch.object(s, 'one', side_effect=responses) as read, patch.object(s.time, 'sleep'):
+                s.startup()
+                self.assertEqual(read.call_count, 3)
+            with patch.object(s, 'one', return_value=responses[-1]):
+                self.assertFalse(s.selector_active(self.t))
+        with patch.object(s, 'one', return_value={'jobs': others + [self.selector()]}):
             self.assertTrue(s.selector_active(self.t))
+
+    def test_startup_respects_github_cooldown_and_bounds_a_missing_runner(self):
+        now = 0
+        throttle = urllib.error.HTTPError('test', 429, 'slow down', {'Retry-After': '45'}, None)
+
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        def read(path):
+            self.assertEqual(path, '/actions/runs/42/attempts/1/jobs?per_page=100&page=1')
+            if not now:
+                raise throttle
+            self.assertGreaterEqual(now, 45)
+            return {'jobs': [self.selector(status='queued', steps=[])]}
+
+        with patch.dict(os.environ, self.selector_env), patch.object(s, 'one', side_effect=read), \
+             patch.object(s.time, 'monotonic', side_effect=lambda: now), patch.object(s.time, 'sleep', sleep):
+            with self.assertRaisesRegex(SystemExit, 'GROUP0.*Re-run failed jobs'):
+                s.startup()
+            self.assertLessEqual(now, s.SELECTOR_STARTUP_SECONDS)
+            self.assertGreaterEqual(now, s.SELECTOR_STARTUP_SECONDS - s.PARENT_POLL_SECONDS)
 
     def test_parent_is_rechecked_after_active_selector(self):
         for changed in (dict(self.p,status='completed',conclusion='cancelled'),

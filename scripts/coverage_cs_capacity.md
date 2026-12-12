@@ -6,23 +6,32 @@ Each Coverage group holds a selector runner while it reserves a worker and
 waits for its result. By default, selectors run on `ubuntu-latest` and share
 the standard GitHub-hosted runner concurrency limit with other CI jobs.
 
-To use a separate pool, set the MatrixOne repository variable
-`COVERAGE_SELECTOR_RUNNER_LABEL` to the label of an already provisioned,
-trusted Linux runner pool. The pool must be available to MatrixOne, support
-jobs lasting up to six hours, have Python 3, Git and Bash, and be able to
-reach GitHub Actions and the configured read-only CS capacity endpoints. If
-`kubectl` is absent when kubeconfig credentials are configured, the selector
-downloads the pinned client from `pkgs.k8s.io` and verifies its checksum.
-Selectors use an Actions write token and read-only capacity credentials, so
-the runner must be ephemeral and isolated from untrusted jobs. A
-GitHub-hosted larger runner using a GitHub-owned Ubuntu image is one option;
-its usage is billed, including for public repositories. `ubuntu-slim` is not
-suitable: it shares the standard concurrency limit and has a 15-minute limit.
+Only `COVERAGE_SELECTOR_RUNNER_LABEL=cs-coverage-selector` on MatrixOne opts
+in. The first attempt then requires both the matching organization runner
+group and label. Unset or unrecognized values and all retries use
+`ubuntu-latest`. Removing the variable affects new jobs only.
 
-Validate the pool's capacity, permissions and dependencies before setting the
-variable. An unavailable label leaves selectors queued; it does not fall back
-automatically. Remove the variable to route new selectors to `ubuntu-latest`.
-This setting does not change worker placement or the CI test scope.
+Before enabling, restrict the group to MatrixOne and the reviewed full SHA
+of the workflow that defines the job,
+`matrixorigin/CI/.github/workflows/coverage-queue-handoff.yaml`. Keep the
+workflow permission in sync with CI pins. A label or repository restriction
+alone cannot isolate workflows in a public repository. Leave the variable
+unset if workflow isolation is unavailable. Validate ephemeral Linux runners,
+network access, cold starts, capacity and cancellation first. Selectors use
+an Actions write token and read-only capacity credentials. When needed,
+the selector extracts a checksum-verified, pinned `kubectl` in runner temp.
+
+On an opted-in first attempt, each group also starts a short hosted check.
+It only reads that attempt's Jobs API and exits once the selector has started
+or finished. If startup cannot be confirmed within four minutes of the check
+starting, the group's fail-fast matrix cancels its selector. This budget does
+not include the hosted check's own queue or checkout time. A failed check
+can also mean GitHub metadata was unavailable. Inspect the failed step and
+use **Re-run failed jobs** to retry on hosted capacity. The selector keeps
+its matrix identity across attempts so the other group's successful child
+can be reused. The check never dispatches or authorizes a worker.
+
+## Worker placement
 
 For an eligible PR to `main` or `4.2-dev`, the entry workflow checks that the
 four S3 test files used with site credentials match the PR's common ancestor

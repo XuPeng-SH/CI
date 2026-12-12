@@ -1,4 +1,4 @@
-"""Exclusive admission for ONE coverage group. All writes are confined to trusted hosted jobs."""
+"""Exclusive admission for one Coverage group. Only trusted selectors can dispatch workers."""
 import hashlib
 import io
 import json
@@ -44,6 +44,7 @@ MAX_RESERVATIONS = 4
 # unchanged ARC state must eventually yield to another verified cold offer.
 LONG_QUEUE_SECONDS = 30 * 60
 SELECTOR_RESERVATION_SECONDS = 84 * 60
+SELECTOR_STARTUP_SECONDS = 4 * 60
 WORKER_READ_RECOVERY_SECONDS = 90
 # A running or completed worker can outlast one GitHub quota window.
 RESULT_RATE_LIMIT_RECOVERY_SECONDS = 60 * 60
@@ -289,10 +290,11 @@ def parent_identity(t, p):
         check(actual == value, f"parent {t['parent']} identity mismatch: {field}")
 
 
-def selector_job(t):
-    """Find the exact group's selector from its indexed control steps."""
+def selector_job(t, *, include_unstarted=False):
+    """Only the startup check can use a job before its control steps are indexed."""
     page = 1
     matches = []
+    route = [f"Route Coverage group {t['group']}", short_title(t)]
     while True:
         admission_remaining()
         data = one(f"/actions/runs/{t['parent']}/attempts/{t['attempt']}/jobs?"
@@ -300,12 +302,11 @@ def selector_job(t):
         admission_remaining()
         jobs = data["jobs"]
         for job in jobs:
-            # GitHub may omit steps that have not started yet. The group and
-            # its indexed control steps identify the selector throughout its run.
-            names = job["name"].split(" / ")
-            if (len(names) >= 2 and names[-2] == f"Route Coverage group {t['group']}"
-                    and any(step["name"] in (RESERVE_STEP, GRANT_STEP, WAIT_STEP, REVOKE_STEP)
-                            for step in (job.get("steps") or []))):
+            # Both matrix roles may list the same steps, including skipped ones.
+            if job["name"].split(" / ")[-2:] != route:
+                continue
+            if include_unstarted or any(step["name"] in (RESERVE_STEP, GRANT_STEP, WAIT_STEP, REVOKE_STEP)
+                                        for step in (job.get("steps") or [])):
                 check(job["run_id"] == t["parent"] and job["run_attempt"] == t["attempt"],
                       "selector identity mismatch")
                 matches.append(job)
@@ -314,6 +315,32 @@ def selector_job(t):
         page += 1
     check(len(matches) <= 1, "ambiguous parent selector")
     return matches[0] if matches else None
+
+
+def startup():
+    """Watch this group's queue only. The matrix owns cancellation and reruns."""
+    t = dict(parent=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
+             group=int(os.environ["GROUP"]))
+    polls = 0
+    try:
+        with admission_window(time.monotonic() + SELECTOR_STARTUP_SECONDS) as window:
+            while True:
+                try:
+                    job = selector_job(t, include_unstarted=True)
+                    if job and job["status"] in ("in_progress", "completed"):
+                        return
+                    delay = PARENT_POLL_SECONDS
+                except OSError as error:
+                    delay, _ = metadata_read_retry(error)
+                polls += 1
+                remaining = window.remaining()
+                if delay >= remaining:
+                    break
+                time.sleep(metadata_poll_delay(delay, polls, remaining, fast_polls=1))
+    except AdmissionDeadlineExceeded:
+        pass
+    raise SystemExit(f"::error::Could not confirm GROUP{t['group']} selector startup within "
+                     f"{SELECTOR_STARTUP_SECONDS}s. Re-run failed jobs to use ubuntu-latest.")
 
 
 def selector_stop_reason(selector):
@@ -1931,4 +1958,4 @@ if __name__ == "__main__":
             raise
         print(json.dumps(value))
     else:
-        {"choose": choose, "admit": admit, "wait": wait, "revoke": revoke}[sys.argv[1]]()
+        {"startup": startup, "choose": choose, "admit": admit, "wait": wait, "revoke": revoke}[sys.argv[1]]()
