@@ -18,16 +18,19 @@ workflow permission in sync with CI pins. A label or repository restriction
 alone cannot isolate workflows in a public repository. Leave the variable
 unset if workflow isolation is unavailable. Validate ephemeral Linux runners,
 network access, cold starts, capacity and cancellation first. Selectors use
-an Actions write token and read-only capacity credentials. When needed,
-the selector extracts a checksum-verified, pinned `kubectl` in runner temp.
+an Actions write token and read-only capacity credentials.
 
 On an opted-in first attempt, each group also starts a short hosted check.
 It only reads that attempt's Jobs API and exits once the selector has started
-or finished. If startup cannot be confirmed within four minutes of the check
-starting, the group's fail-fast matrix cancels its selector. This budget does
-not include the hosted check's own queue or checkout time. A failed check
-can also mean GitHub metadata was unavailable. Inspect the failed step and
-use **Re-run failed jobs** to retry on hosted capacity. The selector keeps
+or finished. After four minutes, the check fails its group only if both the
+attempt's job list and a lookup by job ID still show an unassigned, queued
+selector with no steps. GitHub then cancels that group's selector via
+matrix fail-fast. Assignment can race with cancellation. The budget excludes
+the hosted check's own queue, checkout and final lookup. If checkout or the
+status read fails, the check warns and leaves the selector alone. In that
+case there is no four-minute bound on queue time.
+
+Use **Re-run failed jobs** to retry on hosted capacity. The selector keeps
 its matrix identity across attempts so the other group's successful child
 can be reused. The check never dispatches or authorizes a worker.
 
@@ -52,6 +55,13 @@ run takes the observed capacity. This costs one selector runner and one initial
 child dispatch per group. A failed-job rerun rechecks the live PR and confirms the group's
 previously granted workers have finished. It takes a fresh capacity snapshot
 before dispatching its first reservation.
+
+Preflight and selectors prepare `kubectl` only on the first capacity read
+that needs a kubeconfig. A fresh preflight decision can avoid setup on the
+selector entirely. If the client is missing, the reader allows up to 20
+seconds to extract a pinned, checksum-verified client in runner temp.
+Setup failure skips kubeconfig sites, keeps direct API reads available and
+uses the existing incomplete-inventory placement rules.
 
 For fewer than two spare runners, preflight checks CPU, memory, the node's
 allocatable Pod count and space for a complete DirectPV work volume. Pending ARC replicas consume slots.

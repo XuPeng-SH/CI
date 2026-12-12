@@ -11,6 +11,7 @@ import multiprocessing
 from multiprocessing.connection import wait
 import os
 import re
+import shutil
 import signal
 import ssl
 import subprocess
@@ -20,6 +21,7 @@ from threading import Thread
 import time
 import urllib.request
 from decimal import Decimal, ROUND_CEILING
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 SITES = ("mty", "jed", "mnl2", "ruh")
@@ -678,9 +680,31 @@ def capacity_configs(environment):
     return {site: config for site, config in configs.items() if isinstance(config, dict)}
 
 
+def placement_configs():
+    """Prepare the optional capacity reader once, only when placement needs it."""
+    configs = capacity_configs(os.environ)
+    if not any("kubeconfig" in c for c in configs.values()) or shutil.which("kubectl"):
+        return configs
+    # Only the two trusted placement entrypoints can install a client. The
+    # installer needs neither the Actions token nor any capacity credentials.
+    path = os.environ.get("PATH", os.defpath)
+    try:
+        installed = subprocess.run(
+            ["/bin/bash", Path(__file__).with_name("coverage_prepare_kubectl.sh")],
+            env={"PATH": path, "RUNNER_TEMP": os.environ.get("RUNNER_TEMP", "")},
+            check=True, stdout=subprocess.PIPE, text=True, timeout=20,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        print("::warning::Could not prepare kubectl. Skipping kubeconfig capacity reads.", file=sys.stderr)
+        return {site: c for site, c in configs.items() if "kubeconfig" not in c}
+    os.environ["PATH"] = installed + os.pathsep + path
+    return configs
+
+
 def main():
     choose = sys.argv[1:] == ["--placement"]
-    data = snapshot(capacity_configs(os.environ), placement=choose)
+    configs = placement_configs() if choose else capacity_configs(os.environ)
+    data = snapshot(configs, placement=choose)
     if choose:
         labels = placement_labels(data, os.environ["GITHUB_RUN_ID"])
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:

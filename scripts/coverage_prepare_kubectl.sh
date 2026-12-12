@@ -1,15 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Hosted runners already have kubectl. On a cold control runner, extract only
-# the pinned client from the upstream package without installing it system-wide.
-if command -v kubectl >/dev/null || [[
-    -z "${CS_COVERAGE_CAPACITY_KUBECONFIG_JED:-}${CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2:-}" &&
-    -z "${CS_COVERAGE_CAPACITY_KUBECONFIG_MTY:-}${CS_COVERAGE_CAPACITY_KUBECONFIG_RUH:-}"
-]]; then
-    exit 0
-fi
-
+# Extract the pinned client in the current job's temporary directory only.
+: "${RUNNER_TEMP:?missing runner temporary directory}"
 arch=$(dpkg --print-architecture)
 case "$arch" in
     amd64) digest=8b7cbb11514f5d1d6eadffe61c8338d09d15de551daecc7d0e109d6c4fd0799f ;;
@@ -23,5 +16,6 @@ curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --loca
     "https://pkgs.k8s.io/core:/stable:/v1.32/deb/$arch/kubectl_1.32.3-1.1_${arch}.deb" -o "$package"
 printf '%s  %s\n' "$digest" "$package" | sha256sum --check --status
 dpkg-deb -x "$package" "$directory"
+test -x "$directory/usr/bin/kubectl"
 printf '%s\n' "$directory/usr/bin"
 trap - EXIT

@@ -227,9 +227,9 @@ class EntryTest(unittest.TestCase):
         command = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            probe = root / "entry/scripts/coverage_preflight_placement.sh"
+            probe = root / "entry/scripts/coverage_cs_capacity.py"
             probe.parent.mkdir(parents=True)
-            probe.write_text("touch started\n")
+            probe.write_text("from pathlib import Path\nPath('started').touch()\n")
             for started_at, expected in (("$(date +%s)", True), ("$(($(date +%s) - 250))", False)):
                 with self.subTest(started_at=started_at):
                     subprocess.run(["bash", "-ec", f"COVERAGE_PREFLIGHT_STARTED={started_at}\n{command}"], cwd=root, check=True)

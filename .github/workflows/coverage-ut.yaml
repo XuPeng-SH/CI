@@ -105,7 +105,6 @@ jobs:
             scripts/coverage_pr_entry.py
             scripts/coverage_cs_capacity.py
             scripts/coverage_prepare_kubectl.sh
-            scripts/coverage_preflight_placement.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -144,7 +143,7 @@ jobs:
           CS_COVERAGE_CAPACITY_KUBECONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
         run: |
           if (( $(date +%s) - COVERAGE_PREFLIGHT_STARTED < 240 )); then
-            timeout --kill-after=2s 40s bash entry/scripts/coverage_preflight_placement.sh
+            timeout --kill-after=2s 40s python3 -I entry/scripts/coverage_cs_capacity.py --placement
           fi
   # For PRs outside the tested trust/base scope, keep the pre-cutover CI path.
   legacy:
