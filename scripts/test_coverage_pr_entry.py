@@ -84,6 +84,37 @@ class EntryTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 route(ctx, self.event, self.pr, 204, self.verify_fixture)
 
+    def test_admitted_revisions_use_the_original_coverage_pools(self):
+        head = self.pr["head"]["sha"]
+        for kind, status, expected in (("writer", 204, "cache"), ("writer", 302, "legacy"),
+                                       ("writer", 404, "legacy"), ("external", 204, "legacy"),
+                                       ("external", 404, "legacy")):
+            with self.subTest(kind=kind, status=status):
+                result = route(CALLER, self.event, self.pr, status, self.verify_fixture,
+                               admission=f"{kind}:{head}")
+                self.assertEqual(result["route"], expected)
+                self.assertEqual(result.get("approved_head"), head if expected == "legacy" else None)
+        self.verify_fixture.assert_called_once()
+
+    def test_only_the_protected_relay_can_wake_an_approved_head(self):
+        head = self.pr["head"]["sha"]
+        wake = dict(self.event, action="labeled", label={"name": "ci:run-approved"},
+                    sender={"id": 37929162, "type": "Bot", "login": "mergify[bot]"})
+        def check(event=wake, admission="external:" + head, caller=CALLER):
+            return route(caller, event, self.pr, 404, self.verify_fixture, admission=admission)
+
+        self.assertEqual(check(), {"route": "legacy", "allowed": "false", "approved_head": head})
+        for change in (dict(admission=""), dict(admission="writer:" + head),
+                       dict(admission="external:" + "c"*40), dict(caller=RELEASE_CALLER),
+                       dict(event=dict(wake, label={"name": "safe-to-test"})),
+                       dict(event=dict(wake, sender={"type": "User", "id": 7})),
+                       dict(event=dict(wake, action="opened"))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(**change)
+        self.pr["head"]["sha"] = "c"*40
+        with self.assertRaises(ValueError):
+            check()
+
     def test_only_main_is_enabled_without_rollout_opt_in(self):
         for base, expected in (("main", "cache"), ("4.2-dev", "legacy"),
                                ("4.1-dev", "legacy"), ("4.2-dev-other", "legacy"),
@@ -662,4 +693,4 @@ class EntryTest(unittest.TestCase):
         # Guard the complete reviewed legacy workflow, including storage,
         # eligibility, runner selection, deadlines and artifact publication.
         self.assertEqual(hashlib.sha256(workflow.encode()).hexdigest(),
-                         "d51ca8b10505323662bf6be6c7b78ca0ccf86a5bd5fbb77f988d8ea926bc938a")
+                         "4e953eb3ca2d2df30a6cdb21ad6eb8a843cff3f5e59c18e2d1ede9bdf48a79a2")

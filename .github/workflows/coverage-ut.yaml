@@ -3,6 +3,10 @@ name: MatrixOne UT Coverage
 on:
   workflow_call:
     inputs:
+      admission:
+        description: "Revision admitted by the protected main CI preflight"
+        type: string
+        default: ""
       cache_seed:
         description: "Compatibility input; cache-pool PRs consume verified read-only caches"
         required: false
@@ -88,6 +92,7 @@ jobs:
       contents: read
     outputs:
       route: ${{ steps.entry.outputs.route }}
+      approved_head: ${{ steps.entry.outputs.approved_head }}
       allowed: ${{ steps.entry.outputs.allowed }}
       head_sha: ${{ steps.entry.outputs.head_sha }}
       head_repository: ${{ steps.entry.outputs.head_repository }}
@@ -122,6 +127,7 @@ jobs:
           CS_PR_METADATA_TOKEN: ${{ secrets.TOKEN_ACTION }}
           CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
           COVERAGE_ENABLE_4_2_DEV: ${{ inputs.enable_4_2_dev }}
+          COVERAGE_ADMISSION: ${{ inputs.admission }}
         run: PYTHONPATH="$GITHUB_WORKSPACE/reviewed/scripts" python3 entry/scripts/coverage_pr_entry.py
       - name: Retain the authorized PR head receipt
         if: steps.entry.outputs.route == 'cache'
@@ -151,6 +157,7 @@ jobs:
     if: needs.check_coverage_eligibility.outputs.route == 'legacy'
     uses: ./.github/workflows/coverage-ut-pre-cutover.yaml
     with:
+      approved_head: ${{ needs.check_coverage_eligibility.outputs.approved_head }}
       cache_seed: ${{ inputs.cache_seed }}
       bvt_generation: ${{ inputs.bvt_generation }}
     secrets:

@@ -39,6 +39,19 @@ class CSS3CoverageTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(output.read_text(), f"allowed={str(allowed).lower()}\n")
 
+    def test_shanghai_admission_is_bound_to_the_protected_pr_event(self):
+        head = "a"*40
+        env = dict(IN_ORG="0", SAFE_LABEL="0", SECRETS_READY="true", APPROVED_HEAD=head, EVENT_HEAD=head,
+                   GITHUB_EVENT_NAME="pull_request_target", GITHUB_BASE_REF="main", GITHUB_OUTPUT="/dev/stdout",
+                   GITHUB_WORKFLOW_REF="matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main")
+        for changes in [{}, {"EVENT_HEAD": "b"*40}, {"GITHUB_BASE_REF": "4.2-dev"},
+                        {"GITHUB_EVENT_NAME": "issue_comment"}, {"GITHUB_WORKFLOW_REF": "other"},
+                        {"SECRETS_READY": "false"}]:
+            with self.subTest(changes=changes):
+                result = subprocess.run(["bash", "-c", step_script("eligibility")], capture_output=True,
+                                        text=True, env={**env, **changes})
+                self.assertEqual(result.returncode == 0 and "allowed=true" in result.stdout, not changes)
+
     def test_native_placement_and_pr_source_without_experiment_inputs(self):
         self.assertIn("steps.entry.outputs.allowed == 'true' && github.run_attempt == 1", ENTRY)
         self.assertIn("runner_label: {type: string, default: 'cs-node-cache-7c14g'}", WORKFLOW)

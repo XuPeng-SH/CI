@@ -3,6 +3,10 @@ name: MatrixOne UT Coverage
 on:
   workflow_call:
     inputs:
+      approved_head:
+        description: "Exact main PR head selected for Shanghai by Coverage preflight"
+        type: string
+        default: ""
       cache_seed:
         description: "Opt-in host-ut-v1 cache canary; keep disabled until end-to-end cost is measured"
         required: false
@@ -58,6 +62,7 @@ jobs:
       allowed: ${{ steps.eligibility.outputs.allowed }}
     steps:
       - id: check_in_org
+        if: inputs.approved_head == ''
         name: Check organization membership
         env:
           GH_TOKEN: ${{ secrets.TOKEN_ACTION }}
@@ -81,6 +86,7 @@ jobs:
           done
           echo "in_org=${user_in_org}" >> "$GITHUB_OUTPUT"
       - id: check_safe_label
+        if: inputs.approved_head == ''
         name: Check pull request label
         env:
           GH_TOKEN: ${{ secrets.TOKEN_ACTION }}
@@ -130,12 +136,20 @@ jobs:
       - id: eligibility
         name: Decide coverage eligibility
         env:
+          APPROVED_HEAD: ${{ inputs.approved_head }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
           IN_ORG: ${{ steps.check_in_org.outputs.in_org }}
           SAFE_LABEL: ${{ steps.check_safe_label.outputs.safe_label }}
           SECRETS_READY: ${{ steps.check_coverage_secrets.outputs.ready }}
         run: |
           set -euo pipefail
-          if { [ "${IN_ORG}" = '1' ] || [ "${SAFE_LABEL}" = '1' ]; } && [ "${SECRETS_READY}" = 'true' ]; then
+          if [[ -n "${APPROVED_HEAD:-}" ]]; then
+            [[ "$GITHUB_WORKFLOW_REF" == "matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main" &&
+               "$GITHUB_EVENT_NAME" == pull_request_target && "$GITHUB_BASE_REF" == main &&
+               "$APPROVED_HEAD" =~ ^[0-9a-f]{40}$ && "$APPROVED_HEAD" == "$EVENT_HEAD" &&
+               "$SECRETS_READY" == true ]] || exit 1
+            echo 'allowed=true' >> "$GITHUB_OUTPUT"
+          elif { [ "${IN_ORG}" = '1' ] || [ "${SAFE_LABEL}" = '1' ]; } && [ "${SECRETS_READY}" = 'true' ]; then
             echo 'allowed=true' >> "$GITHUB_OUTPUT"
           else
             echo 'allowed=false' >> "$GITHUB_OUTPUT"

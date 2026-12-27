@@ -108,10 +108,16 @@ def require_caller(ctx):
                     (PROJECT, "pull_request_target", RELEASE_ENTRY)), "unexpected caller")
 
 
-def route(ctx, event, live, member_status, verify_s3_fixture, *, enable_4_2_dev=False):
+def route(ctx, event, live, member_status, verify_s3_fixture, *, enable_4_2_dev=False, admission=""):
     require_caller(ctx)
-    require(event["action"] in {"opened", "synchronize", "reopened", "ready_for_review"},
-            "unexpected event action")
+    action = event["action"]
+    if action == "labeled":
+        sender = event.get("sender", {})
+        require(admission.startswith("external:") and event.get("label", {}).get("name") == "ci:run-approved"
+                and sender.get("id") == 37929162 and sender.get("type") == "Bot"
+                and sender.get("login") == "mergify[bot]", "unexpected approval event")
+    else:
+        require(action in {"opened", "synchronize", "reopened", "ready_for_review"}, "unexpected event action")
     pr = event["pull_request"]
     number = event["number"]
     require(type(number) is int and 0 < number < 10_000_000
@@ -128,6 +134,15 @@ def route(ctx, event, live, member_status, verify_s3_fixture, *, enable_4_2_dev=
     # The approved client never follows membership redirects. A 302 is not
     # proof of membership; like a 404 it must never grant access to cache runners.
     require(member_status in (204, 302, 404), "membership could not be verified")
+    if admission:
+        # Only the protected caller can attest an admission. It has verified
+        # the writer or the exact external receipt before invoking Coverage.
+        require(ctx[2] == ENTRY and base == "main" and not live["head"]["repo"]["archived"]
+                and admission in {"external:" + sha, "writer:" + sha}, "invalid preflight admission")
+        if admission == "external:" + sha:
+            require(action in {"labeled", "synchronize"} and not live["draft"], "unexpected external revision")
+        if admission == "external:" + sha or member_status != 204:
+            return {"route": "legacy", "allowed": "false", "approved_head": sha}
     # Never use an arbitrary caller-selected head, runner label or environment.
     # Draft and PR type labels do not alter CS eligibility. The old path
     # still enforces its own org/safe-to-test eligibility.
@@ -164,7 +179,7 @@ def main():
                 return False
         return matches_target_fixture(source, sha, base, token)
 
-    result = route(ctx, event, pr, status, verify_fixture,
+    result = route(ctx, event, pr, status, verify_fixture, admission=os.environ.get("COVERAGE_ADMISSION", ""),
                    enable_4_2_dev=os.environ.get("COVERAGE_ENABLE_4_2_DEV") == "true")
     if result["route"] == "cache":
         # Preserve the validation workflow's allowlisted, independently auditable
