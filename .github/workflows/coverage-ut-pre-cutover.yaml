@@ -138,16 +138,24 @@ jobs:
         env:
           APPROVED_HEAD: ${{ inputs.approved_head }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
           IN_ORG: ${{ steps.check_in_org.outputs.in_org }}
           SAFE_LABEL: ${{ steps.check_safe_label.outputs.safe_label }}
           SECRETS_READY: ${{ steps.check_coverage_secrets.outputs.ready }}
         run: |
           set -euo pipefail
           if [[ -n "${APPROVED_HEAD:-}" ]]; then
-            [[ "$GITHUB_WORKFLOW_REF" == "matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main" &&
-               "$GITHUB_EVENT_NAME" == pull_request_target && "$GITHUB_BASE_REF" == main &&
+            [[ "$GITHUB_EVENT_NAME" == pull_request_target && "$GITHUB_BASE_REF" == main &&
                "$APPROVED_HEAD" =~ ^[0-9a-f]{40}$ && "$APPROVED_HEAD" == "$EVENT_HEAD" &&
                "$SECRETS_READY" == true ]] || exit 1
+            if [[ "$EVENT_ACTION" == labeled ]]; then
+              [[ "$GITHUB_WORKFLOW_REF" == "matrixorigin/matrixone/.github/workflows/approved-pr-ci.yml@refs/heads/main" &&
+                 "$EVENT_LABEL" == ci:run-approved && "$GITHUB_ACTOR_ID" == 37929162 && "$GITHUB_ACTOR" == 'mergify[bot]' ]] || exit 1
+            else
+              [[ "$GITHUB_WORKFLOW_REF" == "matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main" &&
+                 "$EVENT_ACTION" =~ ^(opened|synchronize|reopened|ready_for_review)$ ]] || exit 1
+            fi
             echo 'allowed=true' >> "$GITHUB_OUTPUT"
           elif { [ "${IN_ORG}" = '1' ] || [ "${SAFE_LABEL}" = '1' ]; } && [ "${SECRETS_READY}" = 'true' ]; then
             echo 'allowed=true' >> "$GITHUB_OUTPUT"

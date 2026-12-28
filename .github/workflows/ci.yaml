@@ -64,9 +64,7 @@ jobs:
         ut_shard: ${{ fromJSON(inputs.ut_sharded && '["light","issues","embedded","heavy-plan"]' || '["all"]') }}
     environment: ci
     runs-on: ${{ vars.UT_RUNNER_LABEL || 'ubuntu-22.04' }}
-    # Preserve the existing check and execution path for every caller that has
-    # not opted into sharding. In sharded mode only the summary job below owns
-    # the established required-check name.
+    # All unsharded callers retain the established UT check name.
     name: ${{ inputs.ut_sharded && format('UT Test shard {0} on Ubuntu/x86', matrix.ut_shard) || 'UT Test on Ubuntu/x86' }}
     steps:
       - name: Pre Clean Some Unneeded Images
@@ -1339,16 +1337,13 @@ jobs:
           retention-days: 1
           compression-level: 6
 
-  # Preserve the established required-check name and make it an AND gate over
-  # every shard. fail-fast=false above ensures one failure cannot hide missing
-  # coverage by cancelling the other shards. Keep this job disabled for the
-  # default single-runner mode: its real UT job already owns the required name,
-  # so merging this workflow has no extra runner cost for existing callers.
+  # GitHub shows the unevaluated name of a skipped job. Give the optional
+  # aggregate its own stable name so it cannot shadow the single-runner check.
   ut-linux-x86:
     if: ${{ always() && inputs.ut_sharded }}
     needs: ut-linux-x86-shard
     runs-on: ubuntu-22.04
-    name: ${{ inputs.ut_sharded && 'UT Test on Ubuntu/x86' || 'UT shard summary (disabled)' }}
+    name: UT shard summary
     steps:
       - name: Require every UT shard
         env:

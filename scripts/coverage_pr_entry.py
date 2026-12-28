@@ -9,6 +9,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 PROJECT = "matrixorigin/matrixone"
 ENTRY = PROJECT + "/.github/workflows/entrypoint.yaml@refs/heads/main"
+APPROVAL_ENTRY = PROJECT + "/.github/workflows/approved-pr-ci.yml@refs/heads/main"
 RELEASE_BASE = "4.2-dev"
 RELEASE_ENTRY = PROJECT + f"/.github/workflows/entrypoint.yaml@refs/heads/{RELEASE_BASE}"
 S3_TESTS = ("cs_s3_fixture_test", "object_storage_arguments_test", "object_storage_test", "s3_fs_test")
@@ -103,14 +104,14 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def require_caller(ctx):
-    require(ctx in ((PROJECT, "pull_request_target", ENTRY),
-                    (PROJECT, "pull_request_target", RELEASE_ENTRY)), "unexpected caller")
+def require_caller(ctx, action):
+    entries = (APPROVAL_ENTRY,) if action == "labeled" else (ENTRY, RELEASE_ENTRY)
+    require(any(ctx == (PROJECT, "pull_request_target", entry) for entry in entries), "unexpected caller")
 
 
 def route(ctx, event, live, member_status, verify_s3_fixture, *, enable_4_2_dev=False, admission=""):
-    require_caller(ctx)
     action = event["action"]
+    require_caller(ctx, action)
     if action == "labeled":
         sender = event.get("sender", {})
         require(admission.startswith("external:") and event.get("label", {}).get("name") == "ci:run-approved"
@@ -137,7 +138,7 @@ def route(ctx, event, live, member_status, verify_s3_fixture, *, enable_4_2_dev=
     if admission:
         # Only the protected caller can attest an admission. It has verified
         # the writer or the exact external receipt before invoking Coverage.
-        require(ctx[2] == ENTRY and base == "main" and not live["head"]["repo"]["archived"]
+        require(ctx[2] in (ENTRY, APPROVAL_ENTRY) and base == "main" and not live["head"]["repo"]["archived"]
                 and admission in {"external:" + sha, "writer:" + sha}, "invalid preflight admission")
         if admission == "external:" + sha:
             require(action in {"labeled", "synchronize"} and not live["draft"], "unexpected external revision")
@@ -157,8 +158,8 @@ def route(ctx, event, live, member_status, verify_s3_fixture, *, enable_4_2_dev=
 def main():
     import node_cache_real_pr_gate as approved  # immutable reviewed helper checkout
     ctx = tuple(os.environ[k] for k in ("GITHUB_REPOSITORY", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF"))
-    require_caller(ctx)
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    require_caller(ctx, event["action"])
     number = event["number"]
     require(type(number) is int and 0 < number < 10_000_000, "invalid PR number")
     token = os.environ["CS_PR_METADATA_TOKEN"]

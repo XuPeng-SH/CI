@@ -14,12 +14,14 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 from scripts.coverage_pr_entry import (
-    ENTRY, PROJECT, RELEASE_BASE, RELEASE_ENTRY, RELEASE_FIXTURES, main, matches_target_fixture, route,
+    APPROVAL_ENTRY, ENTRY, PROJECT, RELEASE_BASE, RELEASE_ENTRY, RELEASE_FIXTURES,
+    main, matches_target_fixture, route,
 )
 from scripts.test_cs_s3_coverage import step_script
 
 ROOT = Path(__file__).resolve().parents[1]
 CALLER = (PROJECT, "pull_request_target", ENTRY)
+APPROVAL_CALLER = (PROJECT, "pull_request_target", APPROVAL_ENTRY)
 RELEASE_CALLER = (PROJECT, "pull_request_target", RELEASE_ENTRY)
 
 
@@ -100,11 +102,14 @@ class EntryTest(unittest.TestCase):
         head = self.pr["head"]["sha"]
         wake = dict(self.event, action="labeled", label={"name": "ci:run-approved"},
                     sender={"id": 37929162, "type": "Bot", "login": "mergify[bot]"})
-        def check(event=wake, admission="external:" + head, caller=CALLER):
+        def check(event=wake, admission="external:" + head, caller=APPROVAL_CALLER):
             return route(caller, event, self.pr, 404, self.verify_fixture, admission=admission)
 
         self.assertEqual(check(), {"route": "legacy", "allowed": "false", "approved_head": head})
-        for change in (dict(admission=""), dict(admission="writer:" + head),
+        for change in (dict(caller=CALLER), dict(admission=""), dict(admission="writer:" + head),
+                       dict(caller=(*CALLER[:2], APPROVAL_ENTRY+"x")),
+                       dict(caller=(PROJECT, "workflow_dispatch", APPROVAL_ENTRY)),
+                       dict(event=self.event), dict(event=self.event, admission=""),
                        dict(admission="external:" + "c"*40), dict(caller=RELEASE_CALLER),
                        dict(event=dict(wake, label={"name": "safe-to-test"})),
                        dict(event=dict(wake, sender={"type": "User", "id": 7})),
@@ -693,4 +698,4 @@ class EntryTest(unittest.TestCase):
         # Guard the complete reviewed legacy workflow, including storage,
         # eligibility, runner selection, deadlines and artifact publication.
         self.assertEqual(hashlib.sha256(workflow.encode()).hexdigest(),
-                         "4e953eb3ca2d2df30a6cdb21ad6eb8a843cff3f5e59c18e2d1ede9bdf48a79a2")
+                         "633bf6971cfcc8b4f4178455b71b21ce6e6f845eb234ee244155350e164cd036")

@@ -42,15 +42,24 @@ class CSS3CoverageTest(unittest.TestCase):
     def test_shanghai_admission_is_bound_to_the_protected_pr_event(self):
         head = "a"*40
         env = dict(IN_ORG="0", SAFE_LABEL="0", SECRETS_READY="true", APPROVED_HEAD=head, EVENT_HEAD=head,
+                   EVENT_ACTION="synchronize",
                    GITHUB_EVENT_NAME="pull_request_target", GITHUB_BASE_REF="main", GITHUB_OUTPUT="/dev/stdout",
                    GITHUB_WORKFLOW_REF="matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/main")
-        for changes in [{}, {"EVENT_HEAD": "b"*40}, {"GITHUB_BASE_REF": "4.2-dev"},
-                        {"GITHUB_EVENT_NAME": "issue_comment"}, {"GITHUB_WORKFLOW_REF": "other"},
-                        {"SECRETS_READY": "false"}]:
-            with self.subTest(changes=changes):
-                result = subprocess.run(["bash", "-c", step_script("eligibility")], capture_output=True,
-                                        text=True, env={**env, **changes})
-                self.assertEqual(result.returncode == 0 and "allowed=true" in result.stdout, not changes)
+        relay = dict(env, EVENT_ACTION="labeled", EVENT_LABEL="ci:run-approved",
+                     GITHUB_ACTOR_ID="37929162", GITHUB_ACTOR="mergify[bot]",
+                     GITHUB_WORKFLOW_REF="matrixorigin/matrixone/.github/workflows/approved-pr-ci.yml@refs/heads/main")
+        invalid = [{"EVENT_HEAD": "b"*40}, {"GITHUB_BASE_REF": "4.2-dev"},
+                   {"GITHUB_EVENT_NAME": "issue_comment"}, {"GITHUB_WORKFLOW_REF": "other"},
+                   {"SECRETS_READY": "false"}]
+        for caller, extra in [(env, [{"EVENT_ACTION": "labeled"}]),
+                              (relay, [{"EVENT_ACTION": "synchronize"}, {"EVENT_LABEL": "size/M"},
+                                       {"GITHUB_ACTOR_ID": "7"}, {"GITHUB_ACTOR": "other"},
+                                       {"GITHUB_WORKFLOW_REF": env["GITHUB_WORKFLOW_REF"]}])]:
+            for changes in [{}, *invalid, *extra]:
+                with self.subTest(caller=caller["EVENT_ACTION"], changes=changes):
+                    result = subprocess.run(["bash", "-c", step_script("eligibility")], capture_output=True,
+                                            text=True, env={**caller, **changes})
+                    self.assertEqual(result.returncode == 0 and "allowed=true" in result.stdout, not changes)
 
     def test_native_placement_and_pr_source_without_experiment_inputs(self):
         self.assertIn("steps.entry.outputs.allowed == 'true' && github.run_attempt == 1", ENTRY)
