@@ -1281,6 +1281,8 @@ def select_worker(t, deadline):
     """Hold one reservation at a time and bound the number of handoffs."""
     attempted = []
     configs = capacity.capacity_configs(os.environ)
+    # A self-hosted selector can consume a slot that preflight just observed.
+    use_preflight = t["attempt"] == 1 and os.getenv("RUNNER_ENVIRONMENT") != "self-hosted"
     sibling_done_selecting = False
     peer_pool = None
     label = None
@@ -1330,7 +1332,7 @@ def select_worker(t, deadline):
         # No child owns this placement yet. A rejected POST or an expired offer
         # can use any eligible pool, including one whose old reservation ended.
         valid_until = offer_valid_until
-        if label is None and t["attempt"] == 1:
+        if label is None and use_preflight:
             label = os.environ.get("COVERAGE_INITIAL_LABEL") or capacity.LABEL
             check(label in FIRST_CS_POOLS or label == capacity.LABEL or (label == capacity.SHANGHAI and t["group"] == 1),
                   "invalid initial Coverage placement")

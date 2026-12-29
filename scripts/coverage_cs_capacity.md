@@ -27,11 +27,16 @@ The preflight logs the reason. Workers require the S3 tests to pass before
 publishing coverage.
 
 The protected PR workflow authorizes the exact head before choosing a
-runner. Its control runner reads ARC state for both
-groups under one 15-second budget. When it sees two spare online runners,
-both groups request the shared CS label. At the first dispatch, the selector
-refreshes any preflight decision older than three minutes. This includes time
-spent reading the worker revision and checking the parent.
+runner. For hosted selectors the control runner reads ARC state for both
+groups under one 15-second budget. At the first dispatch, each selector
+refreshes a decision older than three minutes, including time spent reading
+the worker revision and checking the parent.
+
+Dedicated selectors share nodes with workers. The control runner skips the
+optional placement scan and each selector reads capacity after its own Pod
+has been scheduled. This accounts for its resource requests. Other Pods can
+still take slots between the scan and dispatch. When a scan sees two spare
+online runners, both groups request the shared CS label.
 Each group has its own reservation, so it can move independently if another
 run takes the observed capacity. This costs one selector and one initial
 child dispatch per group. A failed-job rerun rechecks the live PR and confirms the group's

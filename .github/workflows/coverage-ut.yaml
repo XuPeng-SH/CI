@@ -138,7 +138,10 @@ jobs:
           if-no-files-found: error
       - id: placement
         name: Select Coverage runners using verified CS capacity
-        if: steps.entry.outputs.allowed == 'true' && github.run_attempt == 1
+        # Dedicated selectors share worker nodes and measure capacity after binding.
+        if: >-
+          steps.entry.outputs.allowed == 'true' && github.run_attempt == 1 &&
+          vars.COVERAGE_SELECTOR_RUNNER_LABEL != 'cs-coverage-selector'
         continue-on-error: true
         timeout-minutes: 1
         env:

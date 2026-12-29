@@ -24,6 +24,7 @@ class IsolatedActionsTestCase(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop('GITHUB_ENV', None)
+        os.environ.pop('RUNNER_ENVIRONMENT', None)
         os.environ.pop('COVERAGE_API_RETRY_AT', None)
 
 
@@ -2907,6 +2908,17 @@ class QueueRecovery(IsolatedActionsTestCase):
         events = self.run_case(s.capacity.LABEL, attempt=2, offers=[[(self.alternate, 2)]],
                                assignments={51: 0}, winner=51)
         self.assertEqual(events, [("previous grants",), ("refresh",), ("dispatch", 51, self.alternate)])
+
+    def test_selector_sharing_worker_nodes_refreshes_even_a_recent_placement(self):
+        # Binding the selector consumed the last slot on the preflight node.
+        for runner, expected in (
+                ("self-hosted", [("refresh",), ("dispatch", 51, self.alternate)]),
+                ("github-hosted", [("dispatch", 51, self.primary)])):
+            with self.subTest(runner=runner), patch.dict(os.environ, RUNNER_ENVIRONMENT=runner):
+                events = self.run_case(self.primary, group=0, placement_time="970",
+                                       offers=[[(self.primary, 0), (self.alternate, 1)]],
+                                       assignments={51: 0}, winner=51)
+                self.assertEqual(events, expected)
 
     def test_shared_preflight_expires_before_dispatch(self):
         shared = s.capacity.LABEL
