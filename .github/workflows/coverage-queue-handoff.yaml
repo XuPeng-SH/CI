@@ -35,7 +35,10 @@ jobs:
       github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/entrypoint.yaml@refs/heads/4.2-dev')) &&
       (github.event.pull_request.base.ref == 'main' ||
       (inputs.enable_4_2_dev && github.event.pull_request.base.ref == '4.2-dev'))
-    runs-on: ubuntu-latest
+    # Reruns use hosted capacity even when the dedicated pool is offline.
+    runs-on: >-
+      ${{ github.run_attempt == 1 && vars.COVERAGE_SELECTOR_RUNNER_LABEL == 'cs-coverage-selector' &&
+          fromJSON('{"group":"cs-coverage-selector","labels":"cs-coverage-selector"}') || 'ubuntu-latest' }}
     timeout-minutes: 360
     environment: ci
     permissions:

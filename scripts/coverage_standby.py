@@ -1,4 +1,4 @@
-"""Exclusive admission for ONE coverage group. All writes are confined to trusted hosted jobs."""
+"""Exclusive admission for one Coverage group. Only trusted selectors can dispatch workers."""
 import hashlib
 import io
 import json
@@ -1800,7 +1800,7 @@ def worker_progress(r, group, pool, *, cache=None):
     if not target:
         return "waiting for the worker job", run_url(r)
     # Print only known phase text and canonical numeric URLs. Never relay output
-    # from PR code into the trusted hosted dispatcher.
+    # from PR code into the trusted selector.
     url = f"{run_url(r)}/job/{int(target['id'])}"
     runner = target.get("runner_name") or ""
     site = None
